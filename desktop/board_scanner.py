@@ -125,10 +125,20 @@ def _extract_fg_mask_and_luma(
     inner = sq_bgr[pad_y : sh - pad_y, pad_x : sw - pad_x].astype(np.float32)
 
     diff = np.linalg.norm(inner - bg_bgr[None, None, :], axis=2)
-    mask = (diff > 26.0).astype(np.uint8)
+    mask = (diff > 24.0).astype(np.uint8)
     kernel = np.ones((3, 3), dtype=np.uint8)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+
+    # Keep only main piece contour(s) to drop corner coordinate digits (1-8 / a-h),
+    # and fill interior holes so White pieces on White squares become solid masks.
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    filled = np.zeros_like(mask)
+    if cnts:
+        max_area = max(cv2.contourArea(cnt) for cnt in cnts)
+        for cnt in cnts:
+            if cv2.contourArea(cnt) >= max(25.0, max_area * 0.35):
+                cv2.drawContours(filled, [cnt], -1, 1, thickness=-1)
+    mask = cv2.morphologyEx(filled, cv2.MORPH_OPEN, kernel)
 
     fg_area = float(np.sum(mask)) / float(mask.size)
     ys, xs = np.where(mask > 0)
@@ -155,9 +165,10 @@ def _score_piece_types(
     norm_mask: np.ndarray,
     fg_area: float,
     bbox_h: float,
+    max_board_h: float,
     templates: Dict[chess.PieceType, np.ndarray],
 ) -> Dict[chess.PieceType, float]:
-    """Combines template correlation with gentle invariant silhouette priors."""
+    """Combines template correlation with board-relative invariant silhouette priors."""
     scores: Dict[chess.PieceType, float] = {}
 
     for pt, tmpl in templates.items():
@@ -176,20 +187,25 @@ def _score_piece_types(
     top_cols = np.where(np.max(top_band, axis=0) > 0.5)[0]
     top_width = (float(top_cols.max() - top_cols.min() + 1) / 32.0) if len(top_cols) > 0 else 0.0
 
-    # Gentle tie-breakers that stay compatible across Chess.com & Lichess piece sets
-    if asym > 0.22:
-        scores[chess.KNIGHT] += 0.16
-    elif asym < 0.14:
-        scores[chess.KNIGHT] -= 0.14
+    # Knight is the only asymmetric piece
+    if asym >= 0.13:
+        scores[chess.KNIGHT] += 0.30
+    else:
+        scores[chess.KNIGHT] -= 0.18
 
-    if very_top_width > 0.45 and top_width > 0.50 and asym < 0.18:
+    # Pawns are noticeably shorter & smaller area than major/minor pieces
+    rel_h = bbox_h / max(0.01, max_board_h)
+    if fg_area < 0.355 and rel_h < 0.92 and asym < 0.13:
+        scores[chess.PAWN] += 0.16
+    elif fg_area >= 0.37 or rel_h >= 0.94:
+        scores[chess.PAWN] -= 0.18
+
+    if very_top_width > 0.45 and top_width > 0.50 and asym < 0.13:
         scores[chess.ROOK] += 0.08
-    if top_width > 0.56 and very_top_width >= 0.34 and fg_area > 0.40:
+    if top_width > 0.56 and very_top_width >= 0.34 and fg_area > 0.42:
         scores[chess.QUEEN] += 0.08
-    if very_top_width <= 0.34 and asym < 0.18 and fg_area >= 0.38:
+    if very_top_width <= 0.34 and asym < 0.13 and fg_area >= 0.40:
         scores[chess.KING] += 0.06
-    if fg_area < 0.36 and asym < 0.18 and bbox_h < 0.85:
-        scores[chess.PAWN] += 0.05
 
     return scores
 
@@ -231,7 +247,6 @@ def scan_board_from_frame(
                 rank = row
                 file_idx = 7 - col
             sq = chess.square(file_idx, rank)
-            type_scores = _score_piece_types(norm_mask, fg_area, bbox_h, templates)
             occupied.append(
                 {
                     "sq": sq,
@@ -240,13 +255,20 @@ def scan_board_from_frame(
                     "rank": rank,
                     "luma": p70_luma,
                     "bbox_h": bbox_h,
-                    "scores": type_scores,
+                    "fg_area": fg_area,
+                    "norm_mask": norm_mask,
                     "highlighted": bool(highlighted[row, col]),
                 }
             )
 
     if len(occupied) < 2:
         return None
+
+    max_board_h = max(it["bbox_h"] for it in occupied)
+    for it in occupied:
+        it["scores"] = _score_piece_types(
+            it["norm_mask"], it["fg_area"], it["bbox_h"], max_board_h, templates
+        )
 
     # Split White vs Black pieces dynamically by largest gap in interior luminance
     lumas = sorted(item["luma"] for item in occupied)

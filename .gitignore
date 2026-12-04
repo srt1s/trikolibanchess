@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+config.json
+.gradle/
+local.properties
+*/build/
+*.apk
+*.exe
+*.so
+*.nnue

@@ -1,0 +1,464 @@
+package com.satranckocu.overlay
+
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.util.DisplayMetrics
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.core.app.NotificationCompat
+
+/**
+ * Foreground service hosting the click-through board arrow overlay, floating coach panel,
+ * and MediaProjection screen capture loop for Chess.com Android.
+ */
+class CoachOverlayService : Service() {
+
+    private lateinit var windowManager: WindowManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var arrowOverlay: BoardArrowOverlayView? = null
+    private var calibrationView: BoardCalibrationView? = null
+    private var panelView: LinearLayout? = null
+
+    private var tvMove: TextView? = null
+    private var tvEval: TextView? = null
+    private var tvSummary: TextView? = null
+    private var tvReason: TextView? = null
+    private var tvThreat: TextView? = null
+    private var btnColor: Button? = null
+    private var btnArrows: Button? = null
+
+    private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+    private var screenW = 1080
+    private var screenH = 2400
+    private var screenDensity = 420
+
+    private var boardRect: Rect? = null
+    private var playerColor = PieceColor.WHITE
+    private var showArrows = true
+    private var watching = true
+    private val board = ChessBoard()
+    private val watcher = BoardWatcherAndroid()
+    private lateinit var engine: AndroidStockfishEngine
+    private var latestAdvice: AndroidCoachAdvice? = null
+
+    private val captureRunnable = object : Runnable {
+        override fun run() {
+            if (watching && boardRect != null) {
+                grabAndProcessFrame()
+            }
+            mainHandler.postDelayed(this, 180L)
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(dm)
+        screenW = dm.widthPixels
+        screenH = dm.heightPixels
+        screenDensity = dm.densityDpi
+
+        createNotificationChannel()
+        startForeground(101, buildNotification())
+
+        engine = AndroidStockfishEngine(
+            context = this,
+            onResult = { res ->
+                mainHandler.post { handleEngineResult(res) }
+            },
+            onError = { msg ->
+                mainHandler.post {
+                    tvSummary?.text = msg
+                }
+            }
+        )
+        engine.start()
+        createArrowOverlay()
+        createFloatingPanel()
+        analyzeCurrentBoard()
+        mainHandler.postDelayed(captureRunnable, 300L)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED) ?: Activity.RESULT_CANCELED
+        val data: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent?.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent?.getParcelableExtra(EXTRA_RESULT_DATA)
+        }
+        if (resultCode == Activity.RESULT_OK && data != null && mediaProjection == null) {
+            val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            mediaProjection = mgr.getMediaProjection(resultCode, data)
+            setupVirtualDisplay()
+        }
+        return START_STICKY
+    }
+
+    private fun setupVirtualDisplay() {
+        val proj = mediaProjection ?: return
+        imageReader = ImageReader.newInstance(screenW, screenH, PixelFormat.RGBA_8888, 2)
+        virtualDisplay = proj.createVirtualDisplay(
+            "SatrancKocuCapture",
+            screenW,
+            screenH,
+            screenDensity,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            imageReader?.surface,
+            null,
+            null
+        )
+    }
+
+    private fun grabAndProcessFrame() {
+        val rect = boardRect ?: return
+        val reader = imageReader ?: return
+        val image = try {
+            reader.acquireLatestImage()
+        } catch (_: Exception) {
+            null
+        } ?: return
+
+        try {
+            val plane = image.planes[0]
+            val buffer = plane.buffer
+            val pixelStride = plane.pixelStride
+            val rowStride = plane.rowStride
+            val rowPadding = rowStride - pixelStride * screenW
+            val bmp = Bitmap.createBitmap(
+                screenW + rowPadding / pixelStride,
+                screenH,
+                Bitmap.Config.ARGB_8888
+            )
+            bmp.copyPixelsFromBuffer(buffer)
+            val cropped = Bitmap.createBitmap(bmp, 0, 0, screenW, screenH)
+            bmp.recycle()
+
+            val out = watcher.processFrame(cropped, rect, board, playerColor)
+            cropped.recycle()
+
+            if (out != null) {
+                if (out.newGameDetected) {
+                    board.loadFen(ChessBoard.START_FEN)
+                    out.guessedColor?.let {
+                        playerColor = it
+                        updateColorButton()
+                    }
+                    analyzeCurrentBoard()
+                } else if (out.moves.isNotEmpty()) {
+                    var pushed = false
+                    for (mv in out.moves) {
+                        if (board.push(mv)) pushed = true
+                    }
+                    if (pushed) analyzeCurrentBoard()
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            image.close()
+        }
+    }
+
+    private fun analyzeCurrentBoard() {
+        engine.analyze(board.toFen(), movetimeMs = 650, multipv = 3, checkThreat = true)
+    }
+
+    private fun handleEngineResult(res: AndroidAnalysisResult) {
+        if (res.fen != board.toFen()) return
+        val adv = CoachFeedbackBuilder.build(board, res, playerColor)
+        latestAdvice = adv
+        tvMove?.text = adv.headlineMove
+        tvEval?.text = adv.evalText
+        tvSummary?.text = adv.summary
+        tvReason?.text = adv.reason
+        if (adv.threatWarning != null) {
+            tvThreat?.text = "⚠ ${adv.threatWarning}"
+            tvThreat?.visibility = View.VISIBLE
+        } else {
+            tvThreat?.visibility = View.GONE
+        }
+        arrowOverlay?.update(boardRect, playerColor, adv, showArrows)
+    }
+
+    private fun createArrowOverlay() {
+        val view = BoardArrowOverlayView(this)
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        )
+        arrowOverlay = view
+        windowManager.addView(view, params)
+    }
+
+    private fun createFloatingPanel() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 20, 24, 20)
+            background = GradientDrawable().apply {
+                setColor(Color.argb(235, 11, 17, 32))
+                cornerRadius = 28f
+                setStroke(2, Color.rgb(30, 41, 59))
+            }
+        }
+
+        val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val title = TextView(this).apply {
+            text = "♟ trikolibanchess"
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+        }
+        header.addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        val closeBtn = Button(this).apply {
+            text = "✕"
+            setOnClickListener { stopSelf() }
+        }
+        header.addView(closeBtn)
+        root.addView(header)
+
+        val moveRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        tvMove = TextView(this).apply {
+            text = "—"
+            setTextColor(Color.rgb(52, 211, 153))
+            textSize = 19f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+        }
+        tvEval = TextView(this).apply {
+            text = "0.0"
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            gravity = Gravity.END
+        }
+        moveRow.addView(tvMove, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        moveRow.addView(tvEval)
+        root.addView(moveRow)
+
+        tvSummary = TextView(this).apply {
+            text = "Önce 'Tahta Seç' ile Chess.com tahtasını işaretle."
+            setTextColor(Color.rgb(203, 213, 225))
+            textSize = 12f
+        }
+        root.addView(tvSummary)
+
+        tvReason = TextView(this).apply {
+            text = ""
+            setTextColor(Color.rgb(148, 163, 184))
+            textSize = 11f
+        }
+        root.addView(tvReason)
+
+        tvThreat = TextView(this).apply {
+            visibility = View.GONE
+            setTextColor(Color.rgb(252, 165, 165))
+            textSize = 11f
+        }
+        root.addView(tvThreat)
+
+        val btnRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnCalibrate = Button(this).apply {
+            text = "Tahta Seç"
+            setOnClickListener { openCalibration() }
+        }
+        btnColor = Button(this).apply {
+            text = "Beyaz"
+            setOnClickListener {
+                playerColor = playerColor.opposite()
+                updateColorButton()
+                watcher.resetBaseline()
+                arrowOverlay?.update(boardRect, playerColor, latestAdvice, showArrows)
+            }
+        }
+        btnRow1.addView(btnCalibrate)
+        btnRow1.addView(btnColor)
+        root.addView(btnRow1)
+
+        val btnRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        btnArrows = Button(this).apply {
+            text = "Oklar: Açık"
+            setOnClickListener {
+                showArrows = !showArrows
+                text = if (showArrows) "Oklar: Açık" else "Oklar: Gizli"
+                arrowOverlay?.update(boardRect, playerColor, latestAdvice, showArrows)
+            }
+        }
+        val btnUndo = Button(this).apply {
+            text = "Geri Al"
+            setOnClickListener {
+                if (board.pop()) {
+                    watcher.resetBaseline()
+                    analyzeCurrentBoard()
+                }
+            }
+        }
+        val btnNew = Button(this).apply {
+            text = "Yeni"
+            setOnClickListener {
+                board.loadFen(ChessBoard.START_FEN)
+                watcher.resetBaseline()
+                analyzeCurrentBoard()
+            }
+        }
+        btnRow2.addView(btnArrows)
+        btnRow2.addView(btnUndo)
+        btnRow2.addView(btnNew)
+        root.addView(btnRow2)
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 40
+            y = 120
+        }
+
+        // Enable dragging the floating coach panel anywhere on screen
+        root.setOnTouchListener(object : View.OnTouchListener {
+            var initX = 0
+            var initY = 0
+            var touchX = 0f
+            var touchY = 0f
+            override fun onTouch(v: View, event: MotionEvent): Boolean {
+                when (event.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        initX = params.x
+                        initY = params.y
+                        touchX = event.rawX
+                        touchY = event.rawY
+                        return true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        params.x = initX + (event.rawX - touchX).toInt()
+                        params.y = initY + (event.rawY - touchY).toInt()
+                        windowManager.updateViewLayout(root, params)
+                        return true
+                    }
+                }
+                return false
+            }
+        })
+
+        panelView = root
+        windowManager.addView(root, params)
+    }
+
+    private fun updateColorButton() {
+        btnColor?.text = if (playerColor == PieceColor.WHITE) "Beyaz" else "Siyah"
+    }
+
+    private fun openCalibration() {
+        if (calibrationView != null) return
+        val cal = BoardCalibrationView(
+            this,
+            onSelected = { rect ->
+                boardRect = rect
+                watcher.resetBaseline()
+                arrowOverlay?.update(boardRect, playerColor, latestAdvice, showArrows)
+                closeCalibration()
+                tvSummary?.text = "Tahta seçildi! Hamle bekleniyor..."
+            },
+            onCancelled = { closeCalibration() }
+        )
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        )
+        calibrationView = cal
+        windowManager.addView(cal, params)
+    }
+
+    private fun closeCalibration() {
+        calibrationView?.let {
+            try {
+                windowManager.removeView(it)
+            } catch (_: Exception) {
+            }
+        }
+        calibrationView = null
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel(
+                CHANNEL_ID,
+                "trikolibanchess Overlay",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            val mgr = getSystemService(NotificationManager::class.java)
+            mgr.createNotificationChannel(ch)
+        }
+    }
+
+    private fun buildNotification(): Notification {
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("trikolibanchess Aktif")
+            .setContentText("Chess.com üzerinde oklar çalışıyor.")
+            .setSmallIcon(android.R.drawable.ic_menu_compass)
+            .build()
+    }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacks(captureRunnable)
+        engine.stop()
+        closeCalibration()
+        arrowOverlay?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
+        panelView?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
+        virtualDisplay?.release()
+        imageReader?.close()
+        mediaProjection?.stop()
+        super.onDestroy()
+    }
+
+    companion object {
+        const val CHANNEL_ID = "satranc_kocu_overlay"
+        const val ACTION_STOP = "com.satranckocu.overlay.STOP"
+        const val EXTRA_RESULT_CODE = "result_code"
+        const val EXTRA_RESULT_DATA = "result_data"
+    }
+}

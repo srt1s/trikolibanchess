@@ -1,28 +1,31 @@
 package com.satranckocu.overlay
 
-import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
+import java.nio.ByteBuffer
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.sqrt
 
 /**
- * Pure Android Bitmap differential move detector tailored for Chess.com mobile app.
+ * Zero-allocation ByteBuffer differential move detector tailored for Chess.com Android.
  */
 class BoardWatcherAndroid {
-    private var baseLuma = Array(64) { FloatArray(16 * 16) }
-    private var baseColor = Array(64) { FloatArray(16 * 16 * 3) }
-    private var baseEdge = Array(64) { FloatArray(16 * 16) }
+    private var baseLuma = Array(64) { FloatArray(256) }
+    private var baseColor = Array(64) { FloatArray(256 * 3) }
+    private var baseEdge = Array(64) { FloatArray(256) }
     private var hasBaseline = false
 
     private var pendingLuma: Array<FloatArray>? = null
     private var stableTicks = 0
+    private var resetConfirmTicks = 0
     private var resetCooldownUntil = 0L
 
     fun resetBaseline() {
         hasBaseline = false
         pendingLuma = null
         stableTicks = 0
+        resetConfirmTicks = 0
     }
 
     data class DetectionOutput(
@@ -31,19 +34,24 @@ class BoardWatcherAndroid {
         val guessedColor: PieceColor? = null
     )
 
-    fun processFrame(
-        fullScreen: Bitmap,
+    fun processBuffer(
+        buffer: ByteBuffer,
+        imgW: Int,
+        imgH: Int,
+        pixelStride: Int,
+        rowStride: Int,
         boardRect: Rect,
         board: ChessBoard,
         playerColor: PieceColor
     ): DetectionOutput? {
         if (boardRect.width() < 120 || boardRect.height() < 120) return null
-        val left = boardRect.left.coerceIn(0, fullScreen.width - 1)
-        val top = boardRect.top.coerceIn(0, fullScreen.height - 1)
-        val w = boardRect.width().coerceAtMost(fullScreen.width - left)
-        val h = boardRect.height().coerceAtMost(fullScreen.height - top)
+        val left = boardRect.left.coerceIn(0, imgW - 1)
+        val top = boardRect.top.coerceIn(0, imgH - 1)
+        val w = boardRect.width().coerceAtMost(imgW - left)
+        val h = boardRect.height().coerceAtMost(imgH - top)
         if (w < 120 || h < 120) return null
 
+        val cap = buffer.capacity()
         val currLuma = Array(64) { FloatArray(256) }
         val currColor = Array(64) { FloatArray(256 * 3) }
         val currEdge = Array(64) { FloatArray(256) }
@@ -53,11 +61,11 @@ class BoardWatcherAndroid {
         val sqH = h / 8f
 
         for (row in 0..7) {
-            val y0 = top + ((row + 0.22f) * sqH).toInt()
-            val y1 = top + ((row + 0.78f) * sqH).toInt()
+            val y0 = top + ((row + 0.20f) * sqH).toInt()
+            val y1 = top + ((row + 0.80f) * sqH).toInt()
             for (col in 0..7) {
-                val x0 = left + ((col + 0.22f) * sqW).toInt()
-                val x1 = left + ((col + 0.78f) * sqW).toInt()
+                val x0 = left + ((col + 0.20f) * sqW).toInt()
+                val x1 = left + ((col + 0.80f) * sqW).toInt()
 
                 val sq = if (playerColor == PieceColor.WHITE) {
                     makeSq(col, 7 - row)
@@ -72,13 +80,15 @@ class BoardWatcherAndroid {
                 var sumSq = 0f
 
                 for (py in 0 until 16) {
-                    val sy = (y0 + (py + 0.5f) * (y1 - y0) / 16f).toInt().coerceIn(0, fullScreen.height - 1)
+                    val sy = (y0 + (py + 0.5f) * (y1 - y0) / 16f).toInt().coerceIn(0, imgH - 1)
+                    val rowBase = sy * rowStride
                     for (px in 0 until 16) {
-                        val sx = (x0 + (px + 0.5f) * (x1 - x0) / 16f).toInt().coerceIn(0, fullScreen.width - 1)
-                        val pixel = fullScreen.getPixel(sx, sy)
-                        val r = Color.red(pixel).toFloat()
-                        val g = Color.green(pixel).toFloat()
-                        val b = Color.blue(pixel).toFloat()
+                        val sx = (x0 + (px + 0.5f) * (x1 - x0) / 16f).toInt().coerceIn(0, imgW - 1)
+                        val off = rowBase + sx * pixelStride
+                        if (off + 2 >= cap) continue
+                        val r = (buffer.get(off).toInt() and 0xFF).toFloat()
+                        val g = (buffer.get(off + 1).toInt() and 0xFF).toFloat()
+                        val b = (buffer.get(off + 2).toInt() and 0xFF).toFloat()
                         val y = 0.299f * r + 0.587f * g + 0.114f * b
                         val idx = py * 16 + px
                         luma[idx] = y
@@ -90,7 +100,7 @@ class BoardWatcherAndroid {
                     }
                 }
                 val mean = sum / 256f
-                stds[sq] = kotlin.math.sqrt((sumSq / 256f - mean * mean).coerceAtLeast(0f))
+                stds[sq] = sqrt((sumSq / 256f - mean * mean).coerceAtLeast(0f))
 
                 for (py in 1 until 15) {
                     for (px in 1 until 15) {
@@ -110,6 +120,7 @@ class BoardWatcherAndroid {
             hasBaseline = true
             pendingLuma = null
             stableTicks = 0
+            resetConfirmTicks = 0
             return null
         }
 
@@ -135,7 +146,7 @@ class BoardWatcherAndroid {
             }
             val eAvg = (ed / 256f) / 3.0f
             val gAvg = gd / 256f
-            val cAvg = (cd / (256f * 3f))
+            val cAvg = cd / (256f * 3f)
             normEdge[sq] = eAvg
             val comb = 0.45f * eAvg + 0.30f * cAvg + 0.25f * gAvg
             combined[sq] = comb
@@ -146,6 +157,7 @@ class BoardWatcherAndroid {
         if (maxDiff < 6.5f) {
             pendingLuma = null
             stableTicks = 0
+            resetConfirmTicks = 0
             return null
         }
 
@@ -157,15 +169,18 @@ class BoardWatcherAndroid {
                 for (i in 0 until 256) d += abs(currLuma[sq][i] - prevPending[sq][i])
                 inter += d / 256f
             }
-            if (inter / 64f < 1.8f) stableTicks++ else stableTicks = 0
+            if (inter / 64f < 1.6f) stableTicks++ else stableTicks = 0
         } else {
             stableTicks = 0
         }
         pendingLuma = currLuma
-        if (stableTicks < 1) return null
+        if (stableTicks < 2) return null
 
         val now = System.currentTimeMillis()
-        if (board.ply() >= 4 && changedCount >= 12 && now > resetCooldownUntil && looksLikeStart(stds)) {
+        if (board.ply() >= 6 && changedCount >= 12 && now > resetCooldownUntil && looksLikeStart(stds)) {
+            resetConfirmTicks++
+            if (resetConfirmTicks < 2) return null
+            resetConfirmTicks = 0
             val guessed = guessBottomColor(currLuma)
             baseLuma = currLuma
             baseColor = currColor
@@ -175,6 +190,7 @@ class BoardWatcherAndroid {
             resetCooldownUntil = now + 2000L
             return DetectionOutput(newGameDetected = true, guessedColor = guessed)
         }
+        resetConfirmTicks = 0
 
         if (changedCount > 18) {
             stableTicks = 0
@@ -208,9 +224,11 @@ class BoardWatcherAndroid {
 
         var bestMove: ChessMove? = null
         var bestScore = -1e9f
+        val outsideHighCount = outside.count { it > 9.0f }
 
         for (mv in board.legalMoves()) {
             if (mv.promotion != null && mv.promotion != PieceType.QUEEN) continue
+            if (mv.promotion != null && outsideHighCount >= 4) continue
             val aff = board.affectedSquares(mv)
             val minIn = aff.minOf { combined[it] }
             if (minIn < 6.5f) continue
@@ -247,23 +265,16 @@ class BoardWatcherAndroid {
         pieces.sort()
         val emptyMed = empty[16]
         val pieceMed = pieces[16]
-        if (pieceMed < emptyMed + 10f) return false
-        return empty.count { it < emptyMed + 10f } >= 26 && pieces.count { it > emptyMed + 8f } >= 24
+        if (pieceMed < emptyMed + 12f) return false
+        return empty.count { it < emptyMed + 9f } >= 31 && pieces.count { it > emptyMed + 10f } >= 30
     }
 
     private fun guessBottomColor(currLuma: Array<FloatArray>): PieceColor? {
-        // Check brightness of ranks 0-1 vs ranks 6-7 in white orientation
         var botSum = 0f
         var topSum = 0f
         for (f in 0..7) {
-            for (r in 0..1) {
-                val p = currLuma[makeSq(f, r)]
-                botSum += p.average().toFloat()
-            }
-            for (r in 6..7) {
-                val p = currLuma[makeSq(f, r)]
-                topSum += p.average().toFloat()
-            }
+            for (r in 0..1) botSum += currLuma[makeSq(f, r)].average().toFloat()
+            for (r in 6..7) topSum += currLuma[makeSq(f, r)].average().toFloat()
         }
         val diff = (botSum - topSum) / 16f
         return when {

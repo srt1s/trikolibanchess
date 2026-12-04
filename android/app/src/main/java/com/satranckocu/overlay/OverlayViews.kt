@@ -16,7 +16,7 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Click-through transparent overlay drawing coach arrows directly on top of Chess.com.
+ * Click-through transparent overlay drawing arrows directly on top of Chess.com.
  */
 class BoardArrowOverlayView(context: Context) : View(context) {
 
@@ -24,6 +24,7 @@ class BoardArrowOverlayView(context: Context) : View(context) {
     private var playerColor: PieceColor = PieceColor.WHITE
     private var advice: AndroidCoachAdvice? = null
     private var showArrows = true
+    private val viewLoc = IntArray(2)
 
     private val bestPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(235, 16, 215, 145)
@@ -78,12 +79,21 @@ class BoardArrowOverlayView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val rect = boardRect ?: return
+        val rawRect = boardRect ?: return
         if (!showArrows) return
         val adv = advice ?: return
+
+        // Convert screen-absolute boardRect into this overlay view's local coordinates
+        getLocationOnScreen(viewLoc)
+        val rect = Rect(
+            rawRect.left - viewLoc[0],
+            rawRect.top - viewLoc[1],
+            rawRect.right - viewLoc[0],
+            rawRect.bottom - viewLoc[1]
+        )
+
         val sqSize = min(rect.width(), rect.height()) / 8f
 
-        // Threat arrow
         adv.threatPair?.let { (tf, tt) ->
             drawArrow(
                 canvas,
@@ -95,7 +105,6 @@ class BoardArrowOverlayView(context: Context) : View(context) {
             )
         }
 
-        // Alternative move #2
         adv.altMoves.firstOrNull()?.let { (af, at) ->
             drawArrow(
                 canvas,
@@ -107,7 +116,6 @@ class BoardArrowOverlayView(context: Context) : View(context) {
             )
         }
 
-        // Best move arrow
         val bf = adv.bestFrom ?: return
         val bt = adv.bestTo ?: return
         val p1 = sqCenter(rect, bf)
@@ -189,6 +197,7 @@ class BoardCalibrationView(
     private var currX = 0f
     private var currY = 0f
     private var dragging = false
+    private val viewLoc = IntArray(2)
 
     private val dimPaint = Paint().apply { color = Color.argb(145, 9, 13, 24) }
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -252,14 +261,15 @@ class BoardCalibrationView(
         canvas.drawText(
             "Chess.com tahtasının sol üstünden sağ altına sürükle",
             width / 2f,
-            130f,
+            160f,
             bannerText
         )
         if (dragging) {
-            val l = min(startX, currX)
-            val t = min(startY, currY)
-            val r = max(startX, currX)
-            val b = max(startY, currY)
+            getLocationOnScreen(viewLoc)
+            val l = min(startX, currX) - viewLoc[0]
+            val t = min(startY, currY) - viewLoc[1]
+            val r = max(startX, currX) - viewLoc[0]
+            val b = max(startY, currY) - viewLoc[1]
             canvas.drawRect(l, t, r, b, borderPaint)
             val sw = (r - l) / 8f
             val sh = (b - t) / 8f

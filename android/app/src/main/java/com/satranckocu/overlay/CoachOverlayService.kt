@@ -7,7 +7,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
+import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
@@ -32,8 +32,8 @@ import android.widget.TextView
 import androidx.core.app.NotificationCompat
 
 /**
- * Foreground service hosting the click-through board arrow overlay, floating coach panel,
- * and MediaProjection screen capture loop for Chess.com Android.
+ * Foreground service hosting the click-through board arrow overlay, floating panel,
+ * and Android 14+-compliant MediaProjection screen capture loop.
  */
 class CoachOverlayService : Service() {
 
@@ -63,17 +63,28 @@ class CoachOverlayService : Service() {
     private var playerColor = PieceColor.WHITE
     private var showArrows = true
     private var watching = true
+    private var engineReady = false
+    private var uiInitialized = false
     private val board = ChessBoard()
     private val watcher = BoardWatcherAndroid()
     private lateinit var engine: AndroidStockfishEngine
     private var latestAdvice: AndroidCoachAdvice? = null
+
+    private val projectionCallback = object : MediaProjection.Callback() {
+        override fun onStop() {
+            mainHandler.post {
+                emitStatus("Ekran yakalama sonlandırıldı.")
+                stopSelf()
+            }
+        }
+    }
 
     private val captureRunnable = object : Runnable {
         override fun run() {
             if (watching && boardRect != null) {
                 grabAndProcessFrame()
             }
-            mainHandler.postDelayed(this, 180L)
+            mainHandler.postDelayed(this, 160L)
         }
     }
 
@@ -88,60 +99,113 @@ class CoachOverlayService : Service() {
         screenW = dm.widthPixels
         screenH = dm.heightPixels
         screenDensity = dm.densityDpi
-
         createNotificationChannel()
-        startForeground(101, buildNotification())
-
-        engine = AndroidStockfishEngine(
-            context = this,
-            onResult = { res ->
-                mainHandler.post { handleEngineResult(res) }
-            },
-            onError = { msg ->
-                mainHandler.post {
-                    tvSummary?.text = msg
-                }
-            }
-        )
-        engine.start()
-        createArrowOverlay()
-        createFloatingPanel()
-        analyzeCurrentBoard()
-        mainHandler.postDelayed(captureRunnable, 300L)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        if (intent == null || intent.action == ACTION_STOP) {
             stopSelf()
             return START_NOT_STICKY
         }
-        val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED) ?: Activity.RESULT_CANCELED
+
+        val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
         val data: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent?.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+            intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
         } else {
             @Suppress("DEPRECATION")
-            intent?.getParcelableExtra(EXTRA_RESULT_DATA)
+            intent.getParcelableExtra(EXTRA_RESULT_DATA)
         }
-        if (resultCode == Activity.RESULT_OK && data != null && mediaProjection == null) {
-            val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            mediaProjection = mgr.getMediaProjection(resultCode, data)
-            setupVirtualDisplay()
+
+        if (resultCode != Activity.RESULT_OK || data == null) {
+            emitStatus("Ekran yakalama izni eksik, servis başlatılamadı.")
+            stopSelf()
+            return START_NOT_STICKY
         }
-        return START_STICKY
+
+        try {
+            val notif = buildNotification()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(101, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+            } else {
+                startForeground(101, notif)
+            }
+        } catch (e: Exception) {
+            emitStatus("Ön plan servis hatası: ${e.message}")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (!uiInitialized) {
+            uiInitialized = true
+            try {
+                createArrowOverlay()
+                createFloatingPanel()
+                startEngineAsync()
+            } catch (e: Exception) {
+                emitStatus("Overlay pencere hatası: ${e.message}")
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            mainHandler.postDelayed(captureRunnable, 300L)
+        }
+
+        if (mediaProjection == null) {
+            try {
+                val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                val proj = mgr.getMediaProjection(resultCode, data)
+                if (proj == null) {
+                    emitStatus("MediaProjection alınamadı.")
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                // Required on Android 14+ BEFORE createVirtualDisplay()
+                proj.registerCallback(projectionCallback, mainHandler)
+                mediaProjection = proj
+                setupVirtualDisplay()
+            } catch (e: Exception) {
+                emitStatus("Ekran yakalama hatası: ${e.javaClass.simpleName}: ${e.message}")
+                stopSelf()
+                return START_NOT_STICKY
+            }
+        }
+
+        return START_NOT_STICKY
+    }
+
+    private fun startEngineAsync() {
+        engine = AndroidStockfishEngine(
+            context = this,
+            onResult = { res -> mainHandler.post { handleEngineResult(res) } },
+            onError = { msg ->
+                mainHandler.post {
+                    tvSummary?.text = msg
+                    emitStatus(msg)
+                }
+            }
+        )
+        Thread({
+            val ok = engine.start()
+            mainHandler.post {
+                engineReady = ok
+                if (ok) {
+                    analyzeCurrentBoard()
+                }
+            }
+        }, "StartStockfish").start()
     }
 
     private fun setupVirtualDisplay() {
         val proj = mediaProjection ?: return
         imageReader = ImageReader.newInstance(screenW, screenH, PixelFormat.RGBA_8888, 2)
         virtualDisplay = proj.createVirtualDisplay(
-            "SatrancKocuCapture",
+            "trikolibanchessCapture",
             screenW,
             screenH,
             screenDensity,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             imageReader?.surface,
             null,
-            null
+            mainHandler
         )
     }
 
@@ -157,21 +221,17 @@ class CoachOverlayService : Service() {
         try {
             val plane = image.planes[0]
             val buffer = plane.buffer
-            val pixelStride = plane.pixelStride
-            val rowStride = plane.rowStride
-            val rowPadding = rowStride - pixelStride * screenW
-            val bmp = Bitmap.createBitmap(
-                screenW + rowPadding / pixelStride,
-                screenH,
-                Bitmap.Config.ARGB_8888
+            buffer.rewind()
+            val out = watcher.processBuffer(
+                buffer = buffer,
+                imgW = image.width,
+                imgH = image.height,
+                pixelStride = plane.pixelStride,
+                rowStride = plane.rowStride,
+                boardRect = rect,
+                board = board,
+                playerColor = playerColor
             )
-            bmp.copyPixelsFromBuffer(buffer)
-            val cropped = Bitmap.createBitmap(bmp, 0, 0, screenW, screenH)
-            bmp.recycle()
-
-            val out = watcher.processFrame(cropped, rect, board, playerColor)
-            cropped.recycle()
-
             if (out != null) {
                 if (out.newGameDetected) {
                     board.loadFen(ChessBoard.START_FEN)
@@ -188,13 +248,15 @@ class CoachOverlayService : Service() {
                     if (pushed) analyzeCurrentBoard()
                 }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            tvSummary?.text = "Kare okuma hatası: ${e.message}"
         } finally {
             image.close()
         }
     }
 
     private fun analyzeCurrentBoard() {
+        if (!engineReady) return
         engine.analyze(board.toFen(), movetimeMs = 650, multipv = 3, checkThreat = true)
     }
 
@@ -215,6 +277,13 @@ class CoachOverlayService : Service() {
         arrowOverlay?.update(boardRect, playerColor, adv, showArrows)
     }
 
+    private fun applyCutoutMode(params: WindowManager.LayoutParams) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            params.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+    }
+
     private fun createArrowOverlay() {
         val view = BoardArrowOverlayView(this)
         val params = WindowManager.LayoutParams(
@@ -223,20 +292,36 @@ class CoachOverlayService : Service() {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         )
+        applyCutoutMode(params)
         arrowOverlay = view
         windowManager.addView(view, params)
+    }
+
+    private fun makeCompactButton(label: String, onClick: (Button) -> Unit): Button {
+        return Button(this).apply {
+            text = label
+            textSize = 11f
+            isAllCaps = false
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(20, 12, 20, 12)
+            setOnClickListener { onClick(this) }
+        }
     }
 
     private fun createFloatingPanel() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(24, 20, 24, 20)
+            setPadding(22, 18, 22, 18)
             background = GradientDrawable().apply {
                 setColor(Color.argb(235, 11, 17, 32))
-                cornerRadius = 28f
+                cornerRadius = 26f
                 setStroke(2, Color.rgb(30, 41, 59))
             }
         }
@@ -249,10 +334,7 @@ class CoachOverlayService : Service() {
             setTypeface(null, android.graphics.Typeface.BOLD)
         }
         header.addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        val closeBtn = Button(this).apply {
-            text = "✕"
-            setOnClickListener { stopSelf() }
-        }
+        val closeBtn = makeCompactButton("✕") { stopSelf() }
         header.addView(closeBtn)
         root.addView(header)
 
@@ -295,48 +377,33 @@ class CoachOverlayService : Service() {
         root.addView(tvThreat)
 
         val btnRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val btnCalibrate = Button(this).apply {
-            text = "Tahta Seç"
-            setOnClickListener { openCalibration() }
-        }
-        btnColor = Button(this).apply {
-            text = "Beyaz"
-            setOnClickListener {
-                playerColor = playerColor.opposite()
-                updateColorButton()
-                watcher.resetBaseline()
-                arrowOverlay?.update(boardRect, playerColor, latestAdvice, showArrows)
-            }
+        val btnCalibrate = makeCompactButton("Tahta Seç") { openCalibration() }
+        btnColor = makeCompactButton("Beyaz") {
+            playerColor = playerColor.opposite()
+            updateColorButton()
+            watcher.resetBaseline()
+            arrowOverlay?.update(boardRect, playerColor, latestAdvice, showArrows)
         }
         btnRow1.addView(btnCalibrate)
         btnRow1.addView(btnColor)
         root.addView(btnRow1)
 
         val btnRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        btnArrows = Button(this).apply {
-            text = "Oklar: Açık"
-            setOnClickListener {
-                showArrows = !showArrows
-                text = if (showArrows) "Oklar: Açık" else "Oklar: Gizli"
-                arrowOverlay?.update(boardRect, playerColor, latestAdvice, showArrows)
-            }
+        btnArrows = makeCompactButton("Oklar: Açık") { b ->
+            showArrows = !showArrows
+            b.text = if (showArrows) "Oklar: Açık" else "Oklar: Gizli"
+            arrowOverlay?.update(boardRect, playerColor, latestAdvice, showArrows)
         }
-        val btnUndo = Button(this).apply {
-            text = "Geri Al"
-            setOnClickListener {
-                if (board.pop()) {
-                    watcher.resetBaseline()
-                    analyzeCurrentBoard()
-                }
-            }
-        }
-        val btnNew = Button(this).apply {
-            text = "Yeni"
-            setOnClickListener {
-                board.loadFen(ChessBoard.START_FEN)
+        val btnUndo = makeCompactButton("Geri Al") {
+            if (board.pop()) {
                 watcher.resetBaseline()
                 analyzeCurrentBoard()
             }
+        }
+        val btnNew = makeCompactButton("Yeni") {
+            board.loadFen(ChessBoard.START_FEN)
+            watcher.resetBaseline()
+            analyzeCurrentBoard()
         }
         btnRow2.addView(btnArrows)
         btnRow2.addView(btnUndo)
@@ -355,7 +422,6 @@ class CoachOverlayService : Service() {
             y = 120
         }
 
-        // Enable dragging the floating coach panel anywhere on screen
         root.setOnTouchListener(object : View.OnTouchListener {
             var initX = 0
             var initY = 0
@@ -406,9 +472,11 @@ class CoachOverlayService : Service() {
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         )
+        applyCutoutMode(params)
         calibrationView = cal
         windowManager.addView(cal, params)
     }
@@ -421,6 +489,13 @@ class CoachOverlayService : Service() {
             }
         }
         calibrationView = null
+    }
+
+    private fun emitStatus(msg: String) {
+        sendBroadcast(Intent(ACTION_STATUS).apply {
+            setPackage(packageName)
+            putExtra(EXTRA_STATUS_MSG, msg)
+        })
     }
 
     private fun createNotificationChannel() {
@@ -445,19 +520,27 @@ class CoachOverlayService : Service() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(captureRunnable)
-        engine.stop()
+        if (::engine.isInitialized) engine.stop()
         closeCalibration()
         arrowOverlay?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
         panelView?.let { try { windowManager.removeView(it) } catch (_: Exception) {} }
         virtualDisplay?.release()
         imageReader?.close()
-        mediaProjection?.stop()
+        mediaProjection?.let {
+            try {
+                it.unregisterCallback(projectionCallback)
+                it.stop()
+            } catch (_: Exception) {
+            }
+        }
         super.onDestroy()
     }
 
     companion object {
         const val CHANNEL_ID = "satranc_kocu_overlay"
         const val ACTION_STOP = "com.satranckocu.overlay.STOP"
+        const val ACTION_STATUS = "com.satranckocu.overlay.STATUS"
+        const val EXTRA_STATUS_MSG = "status_msg"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
     }

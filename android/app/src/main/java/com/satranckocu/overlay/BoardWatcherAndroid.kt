@@ -17,15 +17,33 @@ class BoardWatcherAndroid {
     private var hasBaseline = false
 
     private var pendingLuma: Array<FloatArray>? = null
+    private var pendingColor: Array<FloatArray>? = null
+    private var pendingEdge: Array<FloatArray>? = null
+    private var pendingStds: FloatArray? = null
+    private var pendingCombined: FloatArray? = null
+    private var pendingNormEdge: FloatArray? = null
+    private var pendingMaxDiff: Float = 0f
+    private var pendingChangedCount: Int = 0
     private var stableTicks = 0
     private var resetConfirmTicks = 0
     private var resetCooldownUntil = 0L
 
     fun resetBaseline() {
         hasBaseline = false
-        pendingLuma = null
-        stableTicks = 0
+        clearPending()
         resetConfirmTicks = 0
+    }
+
+    private fun clearPending() {
+        pendingLuma = null
+        pendingColor = null
+        pendingEdge = null
+        pendingStds = null
+        pendingCombined = null
+        pendingNormEdge = null
+        pendingMaxDiff = 0f
+        pendingChangedCount = 0
+        stableTicks = 0
     }
 
     data class DetectionOutput(
@@ -33,6 +51,25 @@ class BoardWatcherAndroid {
         val newGameDetected: Boolean = false,
         val guessedColor: PieceColor? = null
     )
+
+    /**
+     * Called when MediaProjection returns null (screen completely static since last frame).
+     * Advances settlement immediately so moves without a live ticking clock never stall.
+     */
+    fun onNoNewFrame(board: ChessBoard, playerColor: PieceColor): DetectionOutput? {
+        val pLuma = pendingLuma ?: return null
+        val pColor = pendingColor ?: return null
+        val pEdge = pendingEdge ?: return null
+        val pStds = pendingStds ?: return null
+        val pComb = pendingCombined ?: return null
+        val pNorm = pendingNormEdge ?: return null
+        if (pendingMaxDiff < 6.5f) return null
+        stableTicks++
+        if (stableTicks < 2) return null
+        return finalizeSettledFrame(
+            pLuma, pColor, pEdge, pStds, pComb, pNorm, pendingChangedCount, board, playerColor
+        )
+    }
 
     fun processBuffer(
         buffer: ByteBuffer,
@@ -61,11 +98,12 @@ class BoardWatcherAndroid {
         val sqH = h / 8f
 
         for (row in 0..7) {
-            val y0 = top + ((row + 0.20f) * sqH).toInt()
-            val y1 = top + ((row + 0.80f) * sqH).toInt()
+            // Sample inner 50% of each square so highlight borders & corner pills stay outside
+            val y0 = top + ((row + 0.25f) * sqH).toInt()
+            val y1 = top + ((row + 0.75f) * sqH).toInt()
             for (col in 0..7) {
-                val x0 = left + ((col + 0.20f) * sqW).toInt()
-                val x1 = left + ((col + 0.80f) * sqW).toInt()
+                val x0 = left + ((col + 0.25f) * sqW).toInt()
+                val x1 = left + ((col + 0.75f) * sqW).toInt()
 
                 val sq = if (playerColor == PieceColor.WHITE) {
                     makeSq(col, 7 - row)
@@ -118,8 +156,7 @@ class BoardWatcherAndroid {
             baseColor = currColor
             baseEdge = currEdge
             hasBaseline = true
-            pendingLuma = null
-            stableTicks = 0
+            clearPending()
             resetConfirmTicks = 0
             return null
         }
@@ -155,8 +192,7 @@ class BoardWatcherAndroid {
         }
 
         if (maxDiff < 6.5f) {
-            pendingLuma = null
-            stableTicks = 0
+            clearPending()
             resetConfirmTicks = 0
             return null
         }
@@ -174,8 +210,31 @@ class BoardWatcherAndroid {
             stableTicks = 0
         }
         pendingLuma = currLuma
+        pendingColor = currColor
+        pendingEdge = currEdge
+        pendingStds = stds
+        pendingCombined = combined
+        pendingNormEdge = normEdge
+        pendingMaxDiff = maxDiff
+        pendingChangedCount = changedCount
         if (stableTicks < 2) return null
 
+        return finalizeSettledFrame(
+            currLuma, currColor, currEdge, stds, combined, normEdge, changedCount, board, playerColor
+        )
+    }
+
+    private fun finalizeSettledFrame(
+        currLuma: Array<FloatArray>,
+        currColor: Array<FloatArray>,
+        currEdge: Array<FloatArray>,
+        stds: FloatArray,
+        combined: FloatArray,
+        normEdge: FloatArray,
+        changedCount: Int,
+        board: ChessBoard,
+        playerColor: PieceColor
+    ): DetectionOutput? {
         val now = System.currentTimeMillis()
         if (board.ply() >= 6 && changedCount >= 12 && now > resetCooldownUntil && looksLikeStart(stds)) {
             resetConfirmTicks++
@@ -185,8 +244,7 @@ class BoardWatcherAndroid {
             baseLuma = currLuma
             baseColor = currColor
             baseEdge = currEdge
-            pendingLuma = null
-            stableTicks = 0
+            clearPending()
             resetCooldownUntil = now + 2000L
             return DetectionOutput(newGameDetected = true, guessedColor = guessed)
         }
@@ -202,8 +260,7 @@ class BoardWatcherAndroid {
             baseLuma = currLuma
             baseColor = currColor
             baseEdge = currEdge
-            pendingLuma = null
-            stableTicks = 0
+            clearPending()
             return DetectionOutput(moves = matched)
         }
         return null

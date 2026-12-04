@@ -61,7 +61,7 @@ class CoachOverlayService : Service() {
 
     private var boardRect: Rect? = null
     private var playerColor = PieceColor.WHITE
-    private var showArrows = true
+    private var showHighlights = true
     private var watching = true
     private var engineReady = false
     private var uiInitialized = false
@@ -69,6 +69,8 @@ class CoachOverlayService : Service() {
     private val watcher = BoardWatcherAndroid()
     private lateinit var engine: AndroidStockfishEngine
     private var latestAdvice: AndroidCoachAdvice? = null
+    private var prevEvalWhiteCp: Int? = null
+    private var lastMoverWasWhite: Boolean? = null
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -216,7 +218,12 @@ class CoachOverlayService : Service() {
             reader.acquireLatestImage()
         } catch (_: Exception) {
             null
-        } ?: return
+        }
+        if (image == null) {
+            val out = watcher.onNoNewFrame(board, playerColor)
+            if (out != null) applyDetectionOutput(out)
+            return
+        }
 
         try {
             val plane = image.planes[0]
@@ -232,26 +239,35 @@ class CoachOverlayService : Service() {
                 board = board,
                 playerColor = playerColor
             )
-            if (out != null) {
-                if (out.newGameDetected) {
-                    board.loadFen(ChessBoard.START_FEN)
-                    out.guessedColor?.let {
-                        playerColor = it
-                        updateColorButton()
-                    }
-                    analyzeCurrentBoard()
-                } else if (out.moves.isNotEmpty()) {
-                    var pushed = false
-                    for (mv in out.moves) {
-                        if (board.push(mv)) pushed = true
-                    }
-                    if (pushed) analyzeCurrentBoard()
-                }
-            }
+            if (out != null) applyDetectionOutput(out)
         } catch (e: Exception) {
             tvSummary?.text = "Kare okuma hatası: ${e.message}"
         } finally {
             image.close()
+        }
+    }
+
+    private fun applyDetectionOutput(out: BoardWatcherAndroid.DetectionOutput) {
+        if (out.newGameDetected) {
+            board.loadFen(ChessBoard.START_FEN)
+            prevEvalWhiteCp = null
+            lastMoverWasWhite = null
+            out.guessedColor?.let {
+                playerColor = it
+                updateColorButton()
+            }
+            analyzeCurrentBoard()
+        } else if (out.moves.isNotEmpty()) {
+            var pushed = false
+            for (mv in out.moves) {
+                val moverWhite = board.turn == PieceColor.WHITE
+                if (board.push(mv)) {
+                    prevEvalWhiteCp = latestAdvice?.evalCp
+                    lastMoverWasWhite = moverWhite
+                    pushed = true
+                }
+            }
+            if (pushed) analyzeCurrentBoard()
         }
     }
 
@@ -262,10 +278,17 @@ class CoachOverlayService : Service() {
 
     private fun handleEngineResult(res: AndroidAnalysisResult) {
         if (res.fen != board.toFen()) return
-        val adv = CoachFeedbackBuilder.build(board, res, playerColor)
+        val adv = CoachFeedbackBuilder.build(
+            board = board,
+            result = res,
+            playerColor = playerColor,
+            prevEvalWhiteCp = prevEvalWhiteCp,
+            lastMoverWasWhite = lastMoverWasWhite
+        )
         latestAdvice = adv
         tvMove?.text = adv.headlineMove
-        tvEval?.text = adv.evalText
+        val accSuffix = adv.lastMoveAccuracyPct?.let { " • Son:%$it" } ?: ""
+        tvEval?.text = "${adv.evalText} (%${adv.winPct})$accSuffix"
         tvSummary?.text = adv.summary
         tvReason?.text = adv.reason
         if (adv.threatWarning != null) {
@@ -274,7 +297,7 @@ class CoachOverlayService : Service() {
         } else {
             tvThreat?.visibility = View.GONE
         }
-        arrowOverlay?.update(boardRect, playerColor, adv, showArrows)
+        arrowOverlay?.update(boardRect, playerColor, adv, showHighlights)
     }
 
     private fun applyCutoutMode(params: WindowManager.LayoutParams) {
@@ -382,26 +405,30 @@ class CoachOverlayService : Service() {
             playerColor = playerColor.opposite()
             updateColorButton()
             watcher.resetBaseline()
-            arrowOverlay?.update(boardRect, playerColor, latestAdvice, showArrows)
+            arrowOverlay?.update(boardRect, playerColor, latestAdvice, showHighlights)
         }
         btnRow1.addView(btnCalibrate)
         btnRow1.addView(btnColor)
         root.addView(btnRow1)
 
         val btnRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        btnArrows = makeCompactButton("Oklar: Açık") { b ->
-            showArrows = !showArrows
-            b.text = if (showArrows) "Oklar: Açık" else "Oklar: Gizli"
-            arrowOverlay?.update(boardRect, playerColor, latestAdvice, showArrows)
+        btnArrows = makeCompactButton("Kare: Açık") { b ->
+            showHighlights = !showHighlights
+            b.text = if (showHighlights) "Kare: Açık" else "Kare: Gizli"
+            arrowOverlay?.update(boardRect, playerColor, latestAdvice, showHighlights)
         }
         val btnUndo = makeCompactButton("Geri Al") {
             if (board.pop()) {
+                prevEvalWhiteCp = null
+                lastMoverWasWhite = null
                 watcher.resetBaseline()
                 analyzeCurrentBoard()
             }
         }
         val btnNew = makeCompactButton("Yeni") {
             board.loadFen(ChessBoard.START_FEN)
+            prevEvalWhiteCp = null
+            lastMoverWasWhite = null
             watcher.resetBaseline()
             analyzeCurrentBoard()
         }
@@ -462,7 +489,7 @@ class CoachOverlayService : Service() {
             onSelected = { rect ->
                 boardRect = rect
                 watcher.resetBaseline()
-                arrowOverlay?.update(boardRect, playerColor, latestAdvice, showArrows)
+                arrowOverlay?.update(boardRect, playerColor, latestAdvice, showHighlights)
                 closeCalibration()
                 tvSummary?.text = "Tahta seçildi! Hamle bekleniyor..."
             },
@@ -513,7 +540,7 @@ class CoachOverlayService : Service() {
     private fun buildNotification(): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("trikolibanchess Aktif")
-            .setContentText("Chess.com üzerinde oklar çalışıyor.")
+            .setContentText("Chess.com üzerinde kare vurgusu çalışıyor.")
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .build()
     }

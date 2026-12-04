@@ -5,66 +5,58 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
 import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.PointF
 import android.graphics.Rect
 import android.graphics.RectF
 import android.view.MotionEvent
 import android.view.View
-import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Click-through transparent overlay drawing arrows directly on top of Chess.com.
+ * Click-through transparent overlay that highlights origin/target squares and displays
+ * accuracy % badges without drawing arrows or blocking square centers from MediaProjection.
  */
 class BoardArrowOverlayView(context: Context) : View(context) {
 
     private var boardRect: Rect? = null
     private var playerColor: PieceColor = PieceColor.WHITE
     private var advice: AndroidCoachAdvice? = null
-    private var showArrows = true
+    private var showHighlights = true
     private val viewLoc = IntArray(2)
 
-    private val bestPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(235, 16, 215, 145)
+    private val fromBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(215, 56, 189, 248) // Cyan dashed origin frame
         style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
+        pathEffect = DashPathEffect(floatArrayOf(12f, 8f), 0f)
     }
-    private val bestFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(235, 16, 215, 145)
+    private val bestBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(245, 16, 215, 145) // Bright emerald target frame
+        style = Paint.Style.STROKE
+    }
+    private val bestEdgeGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(36, 16, 215, 145) // Very light tint so center piece stays visible
         style = Paint.Style.FILL
     }
-    private val altPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(160, 56, 189, 248)
+    private val altBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(175, 56, 189, 248)
         style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
     }
-    private val altFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(160, 56, 189, 248)
+    private val threatBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(215, 239, 68, 68)
+        style = Paint.Style.STROKE
+        pathEffect = DashPathEffect(floatArrayOf(10f, 8f), 0f)
+    }
+    private val badgeBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(230, 10, 18, 32)
         style = Paint.Style.FILL
     }
-    private val threatPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(185, 239, 68, 68)
+    private val badgeBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(230, 16, 215, 145)
         style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-        pathEffect = DashPathEffect(floatArrayOf(18f, 12f), 0f)
+        strokeWidth = 2.5f
     }
-    private val threatFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(185, 239, 68, 68)
-        style = Paint.Style.FILL
-    }
-    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(180, 16, 215, 145)
-        style = Paint.Style.STROKE
-        strokeWidth = 4f
-    }
-    private val pillBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(225, 10, 18, 32)
-        style = Paint.Style.FILL
-    }
-    private val pillText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
+    private val badgeText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(236, 253, 245)
         textAlign = Paint.Align.CENTER
         isFakeBoldText = true
     }
@@ -73,17 +65,16 @@ class BoardArrowOverlayView(context: Context) : View(context) {
         boardRect = rect
         playerColor = color
         advice = newAdvice
-        showArrows = visible
+        showHighlights = visible
         postInvalidate()
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val rawRect = boardRect ?: return
-        if (!showArrows) return
+        if (!showHighlights) return
         val adv = advice ?: return
 
-        // Convert screen-absolute boardRect into this overlay view's local coordinates
         getLocationOnScreen(viewLoc)
         val rect = Rect(
             rawRect.left - viewLoc[0],
@@ -92,94 +83,88 @@ class BoardArrowOverlayView(context: Context) : View(context) {
             rawRect.bottom - viewLoc[1]
         )
 
-        val sqSize = min(rect.width(), rect.height()) / 8f
+        val sqW = rect.width() / 8f
+        val sqH = rect.height() / 8f
+        val sqMin = min(sqW, sqH)
+        val radius = max(6f, sqMin * 0.12f)
 
-        adv.threatPair?.let { (tf, tt) ->
-            drawArrow(
+        // Optional opponent threat square border
+        adv.threatSquare?.let { tSq ->
+            val tRect = squareRect(rect, tSq)
+            tRect.inset(4f, 4f)
+            threatBorderPaint.strokeWidth = max(4f, sqMin * 0.06f)
+            canvas.drawRoundRect(tRect, radius, radius, threatBorderPaint)
+        }
+
+        // Draw #2 candidate first (subtle sky-blue frame + corner %)
+        val alt = adv.highlights.getOrNull(1)
+        if (alt != null) {
+            val altRect = squareRect(rect, alt.toSq)
+            altRect.inset(5f, 5f)
+            altBorderPaint.strokeWidth = max(4f, sqMin * 0.055f)
+            canvas.drawRoundRect(altRect, radius, radius, altBorderPaint)
+            drawCornerBadge(
                 canvas,
-                sqCenter(rect, tf),
-                sqCenter(rect, tt),
-                threatPaint.apply { strokeWidth = max(4f, sqSize * 0.09f) },
-                threatFill,
-                max(16f, sqSize * 0.28f)
+                altRect,
+                "%${alt.accuracyPct}",
+                sqMin,
+                Color.argb(210, 56, 189, 248)
             )
         }
 
-        adv.altMoves.firstOrNull()?.let { (af, at) ->
-            drawArrow(
-                canvas,
-                sqCenter(rect, af),
-                sqCenter(rect, at),
-                altPaint.apply { strokeWidth = max(5f, sqSize * 0.11f) },
-                altFill,
-                max(18f, sqSize * 0.30f)
-            )
-        }
+        // Draw #1 best move origin + target square highlight + accuracy % badge
+        val best = adv.highlights.firstOrNull() ?: return
 
-        val bf = adv.bestFrom ?: return
-        val bt = adv.bestTo ?: return
-        val p1 = sqCenter(rect, bf)
-        val p2 = sqCenter(rect, bt)
-        canvas.drawCircle(p2.x, p2.y, sqSize * 0.40f, ringPaint)
-        drawArrow(
+        val fromRect = squareRect(rect, best.fromSq)
+        fromRect.inset(5f, 5f)
+        fromBorderPaint.strokeWidth = max(4f, sqMin * 0.065f)
+        canvas.drawRoundRect(fromRect, radius, radius, fromBorderPaint)
+
+        val toRect = squareRect(rect, best.toSq)
+        toRect.inset(3f, 3f)
+        canvas.drawRoundRect(toRect, radius, radius, bestEdgeGlowPaint)
+        bestBorderPaint.strokeWidth = max(6f, sqMin * 0.095f)
+        canvas.drawRoundRect(toRect, radius, radius, bestBorderPaint)
+
+        // Accuracy & win % badge pinned to top edge of target square (leaves square center clear!)
+        drawCornerBadge(
             canvas,
-            p1,
-            p2,
-            bestPaint.apply { strokeWidth = max(8f, sqSize * 0.17f) },
-            bestFill,
-            max(22f, sqSize * 0.38f)
+            toRect,
+            "%${best.accuracyPct} • K:%${best.winPct}",
+            sqMin,
+            Color.argb(240, 16, 215, 145)
         )
-
-        pillText.textSize = max(24f, sqSize * 0.24f)
-        val label = "${adv.headlineMove} (${adv.evalText})"
-        val tw = pillText.measureText(label) + 26f
-        val th = pillText.textSize + 18f
-        val lx = p2.x.coerceIn(rect.left + tw / 2f, rect.right - tw / 2f)
-        val ly = (p2.y - sqSize * 0.45f).coerceAtLeast(rect.top + th / 2f)
-        val pill = RectF(lx - tw / 2f, ly - th / 2f, lx + tw / 2f, ly + th / 2f)
-        canvas.drawRoundRect(pill, 12f, 12f, pillBg)
-        canvas.drawText(label, lx, ly + pillText.textSize * 0.34f, pillText)
     }
 
-    private fun sqCenter(rect: Rect, sq: Int): PointF {
+    private fun drawCornerBadge(
+        canvas: Canvas,
+        sqRect: RectF,
+        text: String,
+        sqMin: Float,
+        strokeColor: Int
+    ) {
+        badgeText.textSize = max(18f, sqMin * 0.19f)
+        val tw = badgeText.measureText(text) + 18f
+        val th = badgeText.textSize + 10f
+        val cx = sqRect.centerX()
+        val cy = sqRect.top + th * 0.38f
+        val pill = RectF(cx - tw / 2f, cy - th / 2f, cx + tw / 2f, cy + th / 2f)
+        badgeBorder.color = strokeColor
+        canvas.drawRoundRect(pill, 8f, 8f, badgeBg)
+        canvas.drawRoundRect(pill, 8f, 8f, badgeBorder)
+        canvas.drawText(text, cx, cy + badgeText.textSize * 0.34f, badgeText)
+    }
+
+    private fun squareRect(rect: Rect, sq: Int): RectF {
         val f = sqFile(sq)
         val r = sqRank(sq)
         val col = if (playerColor == PieceColor.WHITE) f else 7 - f
         val row = if (playerColor == PieceColor.WHITE) 7 - r else r
         val sw = rect.width() / 8f
         val sh = rect.height() / 8f
-        return PointF(rect.left + (col + 0.5f) * sw, rect.top + (row + 0.5f) * sh)
-    }
-
-    private fun drawArrow(
-        canvas: Canvas,
-        start: PointF,
-        end: PointF,
-        strokePaint: Paint,
-        headPaint: Paint,
-        headLen: Float
-    ) {
-        val dx = end.x - start.x
-        val dy = end.y - start.y
-        val dist = hypot(dx, dy)
-        if (dist < 10f) return
-        val ux = dx / dist
-        val uy = dy / dist
-        val px = -uy
-        val py = ux
-
-        val neckX = end.x - ux * headLen
-        val neckY = end.y - uy * headLen
-        canvas.drawLine(start.x, start.y, neckX, neckY, strokePaint)
-
-        val halfW = headLen * 0.58f
-        val path = Path().apply {
-            moveTo(end.x, end.y)
-            lineTo(neckX + px * halfW, neckY + py * halfW)
-            lineTo(neckX - px * halfW, neckY - py * halfW)
-            close()
-        }
-        canvas.drawPath(path, headPaint)
+        val l = rect.left + col * sw
+        val t = rect.top + row * sh
+        return RectF(l, t, l + sw, t + sh)
     }
 }
 

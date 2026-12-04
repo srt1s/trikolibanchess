@@ -1049,6 +1049,14 @@ def main() -> int:
     app.setFont(QFont("Segoe UI", 9))
     app.setQuitOnLastWindowClosed(True)
     win = CoachWindow()
+
+    def _excepthook(exc_type, exc_val, exc_tb) -> None:
+        import traceback
+        tb_txt = "".join(traceback.format_exception(exc_type, exc_val, exc_tb))
+        win.diag.log("CRASH", str(exc_val), trace=tb_txt.replace("\n", " | "))
+        sys.__excepthook__(exc_type, exc_val, exc_tb)
+
+    sys.excepthook = _excepthook
     win.show()
     return app.exec()
 

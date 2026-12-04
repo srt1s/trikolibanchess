@@ -46,9 +46,9 @@ class DiagEvent:
 
 
 class DiagnosticsStore:
-    """Thread-safe ring buffer of watcher/engine events and frame snapshots."""
+    """Thread-safe ring buffer of watcher/engine events with automatic disk logging."""
 
-    def __init__(self, maxlen: int = 120) -> None:
+    def __init__(self, maxlen: int = 150) -> None:
         self._lock = threading.Lock()
         self._events: Deque[DiagEvent] = deque(maxlen=maxlen)
         self.baseline_frame: Optional[np.ndarray] = None
@@ -67,11 +67,28 @@ class DiagnosticsStore:
         self.last_engine_ms: float = 0.0
         self.last_engine_depth: int = 0
 
+        self._diag_dir = APP_DIR / "diagnostics"
+        self._log_file = self._diag_dir / "latest.log"
+        try:
+            self._diag_dir.mkdir(parents=True, exist_ok=True)
+            self._log_file.write_text(
+                f"=== Session started {datetime.now().isoformat(timespec='seconds')} ===\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
     def log(self, category: str, message: str, **details: Any) -> None:
         ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
         ev = DiagEvent(timestamp=ts, category=category, message=message, details=details)
+        line = ev.format_line()
         with self._lock:
             self._events.append(ev)
+            try:
+                with self._log_file.open("a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
+            except OSError:
+                pass
 
     def update_frames(
         self,
@@ -101,6 +118,11 @@ class DiagnosticsStore:
             self.anomaly_note = f"[{datetime.now().strftime('%H:%M:%S')}] {note}"
             if frame is not None:
                 self.anomaly_snapshot = frame.copy()
+                try:
+                    self._diag_dir.mkdir(parents=True, exist_ok=True)
+                    cv2.imwrite(str(self._diag_dir / "last_anomaly.png"), frame)
+                except OSError:
+                    pass
 
     def get_events_text(self) -> str:
         with self._lock:

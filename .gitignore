@@ -11,3 +11,4 @@ local.properties
 *.exe
 *.so
 *.nnue
+diagnostics/

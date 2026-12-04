@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (
 )
 
 from config import APP_DIR, CoachConfig
+from overlay_widgets import exclude_window_from_capture
 
 
 @dataclass
@@ -390,6 +391,10 @@ class TroubleshootDialog(QDialog):
         self._timer.timeout.connect(self.refresh)
         self._timer.start(1000)
         self.refresh()
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        exclude_window_from_capture(self)
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self._timer.stop()

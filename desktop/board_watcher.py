@@ -199,12 +199,15 @@ class BoardWatcher:
         self._baseline_gray: Optional[np.ndarray] = None
         self._baseline_edge: Optional[np.ndarray] = None
         self._pending_gray: Optional[np.ndarray] = None
+        self._pending_edge: Optional[np.ndarray] = None
         self._stable_ticks: int = 0
         self._unmatched_ticks: int = 0
         self._occluded_ticks: int = 0
         self._reset_confirm_ticks: int = 0
         self._last_status_kind: str = ""
         self._reset_cooldown_until: float = 0.0
+        self._last_commit_time: float = 0.0
+        self._last_commit_squares: Set[int] = set()
 
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -257,11 +260,14 @@ class BoardWatcher:
         self._baseline_gray = None
         self._baseline_edge = None
         self._pending_gray = None
+        self._pending_edge = None
         self._stable_ticks = 0
         self._unmatched_ticks = 0
         self._occluded_ticks = 0
         self._reset_confirm_ticks = 0
         self._last_status_kind = ""
+        self._last_commit_time = 0.0
+        self._last_commit_squares = set()
 
     def _emit_status(self, kind: str, msg: str) -> None:
         if kind == self._last_status_kind:
@@ -310,6 +316,7 @@ class BoardWatcher:
                         self._baseline_gray = curr_gray
                         self._baseline_edge = curr_edge
                         self._pending_gray = None
+                        self._pending_edge = None
                         self._stable_ticks = 0
                         self._unmatched_ticks = 0
                         self._emit_status("ok", "Canlı İzleme")
@@ -334,16 +341,18 @@ class BoardWatcher:
 
                     if float(np.max(combined)) < 8.5:
                         self._pending_gray = None
+                        self._pending_edge = None
                         self._stable_ticks = 0
                         self._unmatched_ticks = 0
                         self._occluded_ticks = 0
                         self._emit_status("ok", "Canlı İzleme")
                         continue
 
-                    # Wait for Chess.com slide animation/drag to settle (~220ms)
-                    if self._pending_gray is not None:
-                        inter = float(np.mean(np.abs(curr_gray - self._pending_gray)))
-                        if inter < 1.5:
+                    # Wait for Chess.com slide animation/drag to settle across all squares (~220ms)
+                    if self._pending_gray is not None and self._pending_edge is not None:
+                        max_inter_gray = float(np.max(np.abs(curr_gray - self._pending_gray)))
+                        max_inter_edge = float(np.max(np.abs(curr_edge - self._pending_edge)))
+                        if max_inter_gray < 2.5 and max_inter_edge < 5.0:
                             self._stable_ticks += 1
                         else:
                             self._stable_ticks = 0
@@ -351,6 +360,7 @@ class BoardWatcher:
                         self._stable_ticks = 0
 
                     self._pending_gray = curr_gray
+                    self._pending_edge = curr_edge
 
                     if self._stable_ticks < 2:
                         continue
@@ -381,8 +391,11 @@ class BoardWatcher:
                         self._baseline_gray = curr_gray
                         self._baseline_edge = curr_edge
                         self._pending_gray = None
+                        self._pending_edge = None
                         self._stable_ticks = 0
                         self._unmatched_ticks = 0
+                        self._last_commit_time = 0.0
+                        self._last_commit_squares = set()
                         self._reset_cooldown_until = time.monotonic() + 2.0
                         self._emit_status("ok", "Canlı İzleme")
                         if self.diag is not None:
@@ -412,18 +425,27 @@ class BoardWatcher:
 
                     # 3. Match 1-ply (or 2-ply) legal moves against our current board
                     last_mv = board_copy.peek() if board_copy.move_stack else None
+                    recent_commit = bool(
+                        last_mv is not None
+                        and (time.monotonic() - self._last_commit_time) <= 2.5
+                    )
                     matched = self._match_legal_moves(
-                        board_copy, combined, norm_edge, last_mv
+                        board_copy, combined, norm_edge, last_mv, recent_commit=recent_commit
                     )
                     if matched:
+                        commit_squares: Set[int] = set()
                         for mv in matched:
                             if mv in self._board.legal_moves:
+                                commit_squares |= _affected_squares(self._board, mv)
                                 self._board.push(mv)
+                        self._last_commit_squares = commit_squares
+                        self._last_commit_time = time.monotonic()
                         self._baseline_frame = frame
                         self._baseline_bgr = curr_bgr
                         self._baseline_gray = curr_gray
                         self._baseline_edge = curr_edge
                         self._pending_gray = None
+                        self._pending_edge = None
                         self._stable_ticks = 0
                         self._unmatched_ticks = 0
                         self._emit_status("ok", "Canlı İzleme")
@@ -436,6 +458,33 @@ class BoardWatcher:
                             self.diag.log("WATCHER", "Hamle algilandi", move=uci_str, ply=self._board.ply(), changed=changed_count, top=top_info)
                         self.on_moves_detected(matched)
                     else:
+                        # If only the just-committed move squares kept settling (animation tail / highlight), refresh baseline
+                        commit_sqs = self._last_commit_squares or (
+                            {last_mv.from_square, last_mv.to_square} if last_mv is not None else set()
+                        )
+                        outside_commit_max = max(
+                            (float(combined[s]) for s in range(64) if s not in commit_sqs),
+                            default=0.0,
+                        )
+                        if recent_commit and commit_sqs and outside_commit_max < 6.5:
+                            self._baseline_frame = frame
+                            self._baseline_bgr = curr_bgr
+                            self._baseline_gray = curr_gray
+                            self._baseline_edge = curr_edge
+                            self._pending_gray = None
+                            self._pending_edge = None
+                            self._stable_ticks = 0
+                            self._unmatched_ticks = 0
+                            self._emit_status("ok", "Canlı İzleme")
+                            if self.diag is not None:
+                                self.diag.update_frames(frame, frame)
+                                self.diag.log(
+                                    "WATCHER",
+                                    "Animasyon sonu taban guncellendi",
+                                    squares=",".join(chess.square_name(s) for s in sorted(commit_sqs)),
+                                )
+                            continue
+
                         # Ignore Chess.com click selection / legal-move dots when no piece actually moved
                         if float(np.max(norm_edge)) < 8.0 and changed_count <= 2:
                             self._unmatched_ticks = 0
@@ -481,16 +530,17 @@ class BoardWatcher:
         combined_diff: np.ndarray,
         edge_diff: np.ndarray,
         prev_move: Optional[chess.Move],
+        recent_commit: bool = False,
     ) -> Optional[List[chess.Move]]:
         """Finds the 1-ply (or 2-ply) legal move(s) best explaining changed squares."""
         prev_squares = (
             {prev_move.from_square, prev_move.to_square} if prev_move else set()
         )
-        # Only discount pure highlight fades when evaluating *outside* penalty,
+        # Only discount pure highlight fades (or recent animation tails) when evaluating *outside* penalty,
         # NEVER crush squares belonging to a candidate move (critical for recaptures!).
         outside_diff = combined_diff.copy()
         for sq in prev_squares:
-            if edge_diff[sq] < 6.0:
+            if edge_diff[sq] < 6.0 or recent_commit:
                 outside_diff[sq] *= 0.25
 
         best_1ply: Optional[chess.Move] = None
@@ -536,6 +586,15 @@ class BoardWatcher:
                 b2.push(m1)
                 for m2 in b2.legal_moves:
                     if m2.promotion and m2.promotion != chess.QUEEN:
+                        continue
+                    # Do not combine an unrelated 1-ply move with a phantom reversal of prev_move caused by animation tail
+                    if (
+                        recent_commit
+                        and prev_move is not None
+                        and m2.from_square == prev_move.to_square
+                        and m2.to_square == prev_move.from_square
+                        and not ({m1.from_square, m1.to_square} & prev_squares)
+                    ):
                         continue
                     aff = aff1 | _affected_squares(b2, m2)
                     if combined_diff[m2.to_square] < 6.0 and m2.to_square != m1.from_square:

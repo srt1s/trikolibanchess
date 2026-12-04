@@ -168,6 +168,24 @@ def test_board_watcher() -> None:
     assert watcher._match_legal_moves(chk_board, cc, cne, None) == [chk_mv]
     print("Chess.com check red-glow tolerance OK")
 
+    # Regression test: prev_move animation tail (e1f1) + black move d8e6 must NOT emit d8e6+f1e1!
+    tail_board = chess.Board("3n4/p3rppk/3r1q1p/3p4/QP1P4/2R1P1R1/P3BP1P/5K2 b - - 8 22")
+    comb_tail = np.zeros(64, dtype=np.float32)
+    edge_tail = np.zeros(64, dtype=np.float32)
+    comb_tail[chess.E6] = 91.0
+    comb_tail[chess.D8] = 55.2
+    comb_tail[chess.E1] = 74.0
+    comb_tail[chess.F1] = 48.3
+    edge_tail[chess.E6] = 40.0
+    edge_tail[chess.D8] = 35.0
+    edge_tail[chess.E1] = 28.0
+    edge_tail[chess.F1] = 24.0
+    got_tail = watcher._match_legal_moves(
+        tail_board, comb_tail, edge_tail, chess.Move.from_uci("e1f1"), recent_commit=True
+    )
+    assert got_tail == [chess.Move.from_uci("d8e6")], f"Animation-tail phantom 2-ply bug: {got_tail}"
+    print("Animation-tail phantom inverse 2-ply guard OK")
+
 
 def render_svg_board(board: chess.Board, last_move: chess.Move | None = None, orientation: chess.Color = chess.WHITE) -> np.ndarray:
     svg = chess.svg.board(

@@ -45,6 +45,7 @@ from overlay_widgets import (
     MiniBoardWidget,
     RegionSelectorOverlay,
 )
+from troubleshoot import DiagnosticsStore, TroubleshootDialog
 
 WM_HOTKEY = 0x0312
 HOTKEY_TOGGLE_ARROWS = 1001  # F8
@@ -203,6 +204,8 @@ class CoachWindow(QWidget):
         self._last_threat_uci: Optional[str] = None
         self._drag_pos: Optional[QPoint] = None
         self._selector: Optional[RegionSelectorOverlay] = None
+        self._troubleshoot_dlg: Optional[TroubleshootDialog] = None
+        self.diag = DiagnosticsStore()
 
         self.board_overlay = BoardOverlay()
 
@@ -212,11 +215,13 @@ class CoachWindow(QWidget):
             hash_mb=self.cfg.hash_mb,
             on_result=lambda res: self.analysis_received.emit(res),
             on_error=lambda msg: self.engine_error_sig.emit(msg),
+            diag=self.diag,
         )
         self.watcher = BoardWatcher(
             on_moves_detected=lambda mvs: self.moves_detected_sig.emit(mvs),
             on_new_game_detected=lambda col: self.new_game_detected_sig.emit(col),
             on_status=lambda kind, msg: self.watcher_status_sig.emit(kind, msg),
+            diag=self.diag,
         )
 
         self.analysis_received.connect(self._on_analysis_result)
@@ -503,6 +508,11 @@ class CoachWindow(QWidget):
         op_row.addWidget(self.slider_opacity, 1)
         cfg_lay.addLayout(op_row)
 
+        btn_troubleshoot = QPushButton("🛠 Sorun Gider / Teşhis (Troubleshoot)")
+        btn_troubleshoot.setToolTip("Canlı ekran fark haritasını, olay günlüğünü ve hata raporunu aç")
+        btn_troubleshoot.clicked.connect(self.open_troubleshoot)
+        cfg_lay.addWidget(btn_troubleshoot)
+
         body_col.addWidget(cfg_card)
         body_col.addStretch()
         self._refresh_toggle_buttons()
@@ -756,8 +766,23 @@ class CoachWindow(QWidget):
                 self._trigger_analysis()
 
     def _resync_baseline(self) -> None:
+        self.diag.log("UI", "Taban manuel yenilendi")
         self.watcher.capture_baseline_now()
         self.lbl_summary.setText("Ekran referansı yenilendi. Sıradaki hamle bekleniyor.")
+
+    def open_troubleshoot(self) -> None:
+        if self._troubleshoot_dlg is None:
+            self._troubleshoot_dlg = TroubleshootDialog(
+                parent=self,
+                store=self.diag,
+                get_cfg_and_board=lambda: (self.cfg, self.board),
+                on_scan_midgame=lambda: self.scan_screen_position(auto_only_if_nonstart=False),
+                on_resync_baseline=self._resync_baseline,
+            )
+        self._troubleshoot_dlg.show()
+        self._troubleshoot_dlg.raise_()
+        self._troubleshoot_dlg.activateWindow()
+        self._troubleshoot_dlg.refresh()
 
     def reset_new_game(self) -> None:
         self.board = chess.Board()

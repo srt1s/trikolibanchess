@@ -80,12 +80,14 @@ class StockfishEngine:
         hash_mb: int = 128,
         on_result: Optional[Callable[[AnalysisResult], None]] = None,
         on_error: Optional[Callable[[str], None]] = None,
+        diag=None,
     ) -> None:
         self.executable_path = executable_path
         self.threads = max(1, int(threads))
         self.hash_mb = max(16, int(hash_mb))
         self.on_result = on_result
         self.on_error = on_error
+        self.diag = diag
 
         self._proc: Optional[subprocess.Popen[str]] = None
         self._lock = threading.Lock()
@@ -147,6 +149,9 @@ class StockfishEngine:
         self._send(f"setoption name Hash value {self.hash_mb}")
         self._send("isready")
         self._wait_for("readyok", timeout=5.0)
+        if self.diag is not None:
+            self.diag.engine_pid = proc.pid
+            self.diag.log("ENGINE", "Stockfish baslatildi", pid=proc.pid, threads=self.threads)
         return True
 
     def _kill_proc(self) -> None:
@@ -253,6 +258,9 @@ class StockfishEngine:
             if self._proc is None or self._proc.poll() is not None:
                 if self._restarts_attempted < 3:
                     self._restarts_attempted += 1
+                    if self.diag is not None:
+                        self.diag.engine_restarts = self._restarts_attempted
+                        self.diag.log("ENGINE", "Stockfish yeniden baslatiliyor", attempt=self._restarts_attempted)
                     self._kill_proc()
                     if not self._spawn_process():
                         continue
@@ -283,6 +291,7 @@ class StockfishEngine:
         effective_multipv = min(multipv, max(1, legal_count))
         turn_sign = 1 if board.turn == chess.WHITE else -1
 
+        t_start = time.perf_counter()
         self._send(f"setoption name MultiPV value {effective_multipv}")
         self._send(f"position fen {fen}")
         with self._lock:
@@ -389,6 +398,13 @@ class StockfishEngine:
 
         if req_id != self._latest_request_id or self._cancel_current.is_set():
             return
+
+        if self.diag is not None:
+            elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+            self.diag.last_engine_ms = elapsed_ms
+            self.diag.last_engine_depth = max_depth
+            top_mv = ordered[0].uci_move if ordered else "none"
+            self.diag.log("ENGINE", "Analiz bitti", best=top_mv, depth=max_depth, ms=round(elapsed_ms, 0))
 
         if self.on_result:
             self.on_result(

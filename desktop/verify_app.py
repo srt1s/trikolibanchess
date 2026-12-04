@@ -96,7 +96,7 @@ def test_board_watcher() -> None:
     b1.push(m1)
     img1 = render_board(b1, highlight={chess.E2, chess.E4})
     b1_bgr, b1_g, b1_e, _ = _extract_square_features(img1, "white")
-    comb1, ne1 = _compute_square_diffs(b1_bgr, b1_g, b1_e, b0_bgr, b0_g, b0_e)
+    comb1, ne1, _, _ = _compute_square_diffs(b1_bgr, b1_g, b1_e, b0_bgr, b0_g, b0_e)
     assert watcher._match_legal_moves(b0, comb1, ne1, None) == [m1]
 
     # 2nd move with highlight fade
@@ -105,7 +105,7 @@ def test_board_watcher() -> None:
     b2.push(m2)
     img2 = render_board(b2, highlight={chess.E7, chess.E5})
     b2_bgr, b2_g, b2_e, _ = _extract_square_features(img2, "white")
-    comb2, ne2 = _compute_square_diffs(b2_bgr, b2_g, b2_e, b1_bgr, b1_g, b1_e)
+    comb2, ne2, _, _ = _compute_square_diffs(b2_bgr, b2_g, b2_e, b1_bgr, b1_g, b1_e)
     assert watcher._match_legal_moves(b1, comb2, ne2, m1) == [m2]
     print("BoardWatcher 1-ply + highlight fade OK")
 
@@ -123,7 +123,7 @@ def test_board_watcher() -> None:
     recap_b1.push(recap_m1)
     r_img1 = render_board(recap_b1, highlight={chess.E1, chess.E8}, same_shape=True)
     r1_bgr, r1_g, r1_e, _ = _extract_square_features(r_img1, "white")
-    rc1, rne1 = _compute_square_diffs(r1_bgr, r1_g, r1_e, r0_bgr, r0_g, r0_e)
+    rc1, rne1, _, _ = _compute_square_diffs(r1_bgr, r1_g, r1_e, r0_bgr, r0_g, r0_e)
     assert watcher._match_legal_moves(recap_b0, rc1, rne1, None) == [recap_m1]
 
     recap_m2 = chess.Move.from_uci("a8e8")  # Black immediately recaptures Rxe8 on same square!
@@ -131,7 +131,7 @@ def test_board_watcher() -> None:
     recap_b2.push(recap_m2)
     r_img2 = render_board(recap_b2, highlight={chess.A8, chess.E8}, same_shape=True)
     r2_bgr, r2_g, r2_e, _ = _extract_square_features(r_img2, "white")
-    rc2, rne2 = _compute_square_diffs(r2_bgr, r2_g, r2_e, r1_bgr, r1_g, r1_e)
+    rc2, rne2, _, _ = _compute_square_diffs(r2_bgr, r2_g, r2_e, r1_bgr, r1_g, r1_e)
     got_recap = watcher._match_legal_moves(recap_b1, rc2, rne2, recap_m1)
     assert got_recap == [recap_m2], f"Recapture failed! Got {got_recap}"
     print("Same-square recapture (Rxe8+ -> Rxe8) OK")
@@ -144,7 +144,7 @@ def test_board_watcher() -> None:
     b3.push(m4)
     img3 = render_board(b3, highlight={chess.B8, chess.C6})
     b3_bgr, b3_g, b3_e, _ = _extract_square_features(img3, "white")
-    comb3, ne3 = _compute_square_diffs(b3_bgr, b3_g, b3_e, b2_bgr, b2_g, b2_e)
+    comb3, ne3, _, _ = _compute_square_diffs(b3_bgr, b3_g, b3_e, b2_bgr, b2_g, b2_e)
     assert watcher._match_legal_moves(b2, comb3, ne3, m2) == [m3, m4]
     print("BoardWatcher 2-ply fast sequence OK")
 
@@ -164,7 +164,7 @@ def test_board_watcher() -> None:
     chk_img1[0:40, 160:200, 2] = 230
     chk_img1[0:40, 160:200, 1] = 40
     c1_bgr, c1_g, c1_e, _ = _extract_square_features(chk_img1, "white")
-    cc, cne = _compute_square_diffs(c1_bgr, c1_g, c1_e, c0_bgr, c0_g, c0_e)
+    cc, cne, _, _ = _compute_square_diffs(c1_bgr, c1_g, c1_e, c0_bgr, c0_g, c0_e)
     assert watcher._match_legal_moves(chk_board, cc, cne, None) == [chk_mv]
     print("Chess.com check red-glow tolerance OK")
 
@@ -217,7 +217,7 @@ def test_scanner_and_brightness_immunity() -> None:
     g_bgr, g_gray, g_edge, _ = _extract_square_features(board_only, "white")
     dimmed = np.clip(board_only.astype(np.int16) - 15, 0, 255).astype(np.uint8)
     b_bgr, b_gray, b_edge, _ = _extract_square_features(dimmed, "white")
-    comb_shift, _ = _compute_square_diffs(b_bgr, b_gray, b_edge, g_bgr, g_gray, g_edge)
+    comb_shift, _, _, _ = _compute_square_diffs(b_bgr, b_gray, b_edge, g_bgr, g_gray, g_edge)
     assert int(np.sum(comb_shift > 9.0)) == 0, f"False changed squares on brightness shift: {comb_shift}"
     print("Global brightness shift immunity OK")
 
@@ -238,6 +238,13 @@ def test_qt_ui() -> None:
     win.toggle_player_color()
     win.board_overlay.repaint()
     win.repaint()
+    win.diag.log("TEST", "Troubleshoot log check", ok=True)
+    win.open_troubleshoot()
+    app.processEvents()
+    assert win._troubleshoot_dlg is not None and win._troubleshoot_dlg.isVisible()
+    rep = win.diag.build_text_report(win.cfg, win.board)
+    assert "TROUBLESHOOT RAPORU" in rep
+    win._troubleshoot_dlg.close()
     sel = RegionSelectorOverlay("white")
     sel.show()
     app.processEvents()

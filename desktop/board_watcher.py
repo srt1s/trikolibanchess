@@ -157,8 +157,8 @@ def _compute_square_diffs(
     base_bgr: np.ndarray,
     base_gray: np.ndarray,
     base_edge: np.ndarray,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Computes per-square combined change score and normalized edge diff (64,)."""
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Computes per-square combined, edge, gray, and BGR diff arrays (64,)."""
     # Compensate for global brightness/Night-Light/focus dimming shifts across the screen
     gray_delta = curr_gray - base_gray
     gray_shift = float(np.median(gray_delta))
@@ -169,7 +169,7 @@ def _compute_square_diffs(
     gray_diff = np.mean(np.abs(gray_delta - gray_shift), axis=(1, 2))
     bgr_diff = np.mean(np.abs(bgr_delta - bgr_shift[None, None, None, :]), axis=(1, 2, 3))
     combined = 0.45 * edge_diff + 0.30 * bgr_diff + 0.25 * gray_diff
-    return combined, edge_diff
+    return combined, edge_diff, gray_diff, bgr_diff
 
 
 class BoardWatcher:
@@ -180,10 +180,12 @@ class BoardWatcher:
         on_moves_detected: Callable[[List[chess.Move]], None],
         on_new_game_detected: Optional[Callable[[Optional[str]], None]] = None,
         on_status: Optional[Callable[[str, str], None]] = None,  # (kind, message)
+        diag=None,
     ) -> None:
         self.on_moves_detected = on_moves_detected
         self.on_new_game_detected = on_new_game_detected
         self.on_status = on_status
+        self.diag = diag
 
         self._lock = threading.Lock()
         self._region: Optional[BoardRegion] = None
@@ -192,6 +194,7 @@ class BoardWatcher:
         self._enabled: bool = True
         self._auto_reset: bool = True
 
+        self._baseline_frame: Optional[np.ndarray] = None
         self._baseline_bgr: Optional[np.ndarray] = None
         self._baseline_gray: Optional[np.ndarray] = None
         self._baseline_edge: Optional[np.ndarray] = None
@@ -249,6 +252,7 @@ class BoardWatcher:
             self._reset_baseline_locked()
 
     def _reset_baseline_locked(self) -> None:
+        self._baseline_frame = None
         self._baseline_bgr = None
         self._baseline_gray = None
         self._baseline_edge = None
@@ -293,13 +297,15 @@ class BoardWatcher:
                 except Exception:
                     continue
 
-                frame = np.asarray(raw, dtype=np.uint8)[:, :, :3]
+                t0 = time.perf_counter()
+                frame = np.asarray(raw, dtype=np.uint8)[:, :, :3].copy()
                 curr_bgr, curr_gray, curr_edge, curr_stds = _extract_square_features(
                     frame, color
                 )
 
                 with self._lock:
                     if self._baseline_gray is None or self._baseline_edge is None or self._baseline_bgr is None:
+                        self._baseline_frame = frame
                         self._baseline_bgr = curr_bgr
                         self._baseline_gray = curr_gray
                         self._baseline_edge = curr_edge
@@ -307,9 +313,12 @@ class BoardWatcher:
                         self._stable_ticks = 0
                         self._unmatched_ticks = 0
                         self._emit_status("ok", "Canlı İzleme")
+                        if self.diag is not None:
+                            self.diag.update_frames(frame, frame)
+                            self.diag.log("WATCHER", "Yeni taban goruntu alindi", ply=board_copy.ply(), color=color)
                         continue
 
-                    combined, norm_edge = _compute_square_diffs(
+                    combined, norm_edge, gray_diff, bgr_diff = _compute_square_diffs(
                         curr_bgr,
                         curr_gray,
                         curr_edge,
@@ -317,6 +326,11 @@ class BoardWatcher:
                         self._baseline_gray,
                         self._baseline_edge,
                     )
+                    if self.diag is not None:
+                        self.diag.watcher_fps_ms = (time.perf_counter() - t0) * 1000.0
+                        self.diag.update_frames(
+                            None, frame, combined, norm_edge, gray_diff, bgr_diff
+                        )
 
                     if float(np.max(combined)) < 6.5:
                         self._pending_gray = None
@@ -362,6 +376,7 @@ class BoardWatcher:
                             )
                             self._player_color = effective_color
                         self._board = chess.Board()
+                        self._baseline_frame = frame
                         self._baseline_bgr = curr_bgr
                         self._baseline_gray = curr_gray
                         self._baseline_edge = curr_edge
@@ -370,6 +385,14 @@ class BoardWatcher:
                         self._unmatched_ticks = 0
                         self._reset_cooldown_until = time.monotonic() + 2.0
                         self._emit_status("ok", "Canlı İzleme")
+                        if self.diag is not None:
+                            self.diag.update_frames(frame, frame)
+                            self.diag.log(
+                                "WATCHER",
+                                "Otomatik yeni oyun sifirlama",
+                                changed=changed_count,
+                                guessed_color=guessed_color,
+                            )
                         if self.on_new_game_detected:
                             self.on_new_game_detected(guessed_color)
                         continue
@@ -381,6 +404,9 @@ class BoardWatcher:
                         self._occluded_ticks += 1
                         if self._occluded_ticks >= 6:
                             self._emit_status("occluded", "Tahta Örtülü/Kaymış")
+                            if self._occluded_ticks == 6 and self.diag is not None:
+                                self.diag.capture_anomaly(f"Tahta ortulu/kaymis (changed={changed_count})", frame)
+                                self.diag.log("WATCHER", "Tahta ortulu/kaymis", changed=changed_count, max_diff=round(float(np.max(combined)), 1))
                         continue
                     self._occluded_ticks = 0
 
@@ -390,10 +416,10 @@ class BoardWatcher:
                         board_copy, combined, norm_edge, last_mv
                     )
                     if matched:
-                        # Update board immediately under lock to prevent stale-board races!
                         for mv in matched:
                             if mv in self._board.legal_moves:
                                 self._board.push(mv)
+                        self._baseline_frame = frame
                         self._baseline_bgr = curr_bgr
                         self._baseline_gray = curr_gray
                         self._baseline_edge = curr_edge
@@ -401,9 +427,22 @@ class BoardWatcher:
                         self._stable_ticks = 0
                         self._unmatched_ticks = 0
                         self._emit_status("ok", "Canlı İzleme")
+                        if self.diag is not None:
+                            uci_str = "+".join(m.uci() for m in matched)
+                            top_sqs = sorted(range(64), key=lambda s: float(combined[s]), reverse=True)[:4]
+                            top_info = " ".join(f"{chess.square_name(s)}:{combined[s]:.1f}" for s in top_sqs)
+                            self.diag.update_frames(frame, frame)
+                            self.diag.last_match_summary = f"{uci_str} (ply={self._board.ply()}, {top_info})"
+                            self.diag.log("WATCHER", "Hamle algilandi", move=uci_str, ply=self._board.ply(), changed=changed_count, top=top_info)
                         self.on_moves_detected(matched)
                     else:
                         self._unmatched_ticks += 1
+                        if self.diag is not None and self._unmatched_ticks in (2, 8):
+                            diag_reason = self._explain_unmatched(board_copy, combined, norm_edge, last_mv)
+                            self.diag.last_unmatched_summary = diag_reason
+                            self.diag.log("WATCHER", "Eslesmeyen degisim", tick=self._unmatched_ticks, changed=changed_count, detail=diag_reason)
+                            if self._unmatched_ticks == 8:
+                                self.diag.capture_anomaly(f"Senkron bozuldu: {diag_reason}", frame)
                         if self._unmatched_ticks >= 8 and changed_count >= 2:
                             self._emit_status("desync", "Senkron Kontrol Et")
 
@@ -507,3 +546,32 @@ class BoardWatcher:
                 return best_2ply
 
         return None
+
+    def _explain_unmatched(
+        self,
+        board: chess.Board,
+        combined_diff: np.ndarray,
+        edge_diff: np.ndarray,
+        prev_move: Optional[chess.Move],
+    ) -> str:
+        """Explains top changed squares and why the closest legal move was rejected."""
+        top_sqs = sorted(range(64), key=lambda s: float(combined_diff[s]), reverse=True)[:4]
+        sq_txt = " ".join(f"{chess.square_name(s)}={combined_diff[s]:.1f}" for s in top_sqs)
+        best_mv = None
+        best_raw = -1e9
+        best_why = ""
+        for mv in board.legal_moves:
+            if mv.promotion and mv.promotion != chess.QUEEN:
+                continue
+            aff = _affected_squares(board, mv)
+            avg_in = sum(float(combined_diff[s]) for s in aff) / len(aff)
+            min_in = min(float(combined_diff[s]) for s in aff)
+            out_vals = sorted([float(combined_diff[s]) for s in range(64) if s not in aff], reverse=True)
+            pen = sum(out_vals[:2]) * 0.85
+            score = avg_in - pen
+            if score > best_raw:
+                best_raw = score
+                best_mv = mv
+                best_why = f"min={min_in:.1f}, avg={avg_in:.1f}, pen={pen:.1f}, score={score:.1f}"
+        mv_txt = f"{best_mv.uci()}({best_why})" if best_mv else "none"
+        return f"squares=[{sq_txt}] closest={mv_txt}"

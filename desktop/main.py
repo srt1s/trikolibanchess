@@ -377,25 +377,6 @@ class CoachWindow(QWidget):
         self.threat_card.setVisible(False)
         body_col.addWidget(self.threat_card)
 
-        # Candidate lines card
-        lines_card = QFrame()
-        lines_card.setObjectName("Card")
-        lines_lay = QVBoxLayout(lines_card)
-        lines_lay.setContentsMargins(10, 7, 10, 7)
-        lines_lay.setSpacing(4)
-        lines_title = QLabel("Önerilen Varyantlar")
-        lines_title.setStyleSheet("color:#94a3b8; font-size:7.5pt; font-weight:700;")
-        lines_lay.addWidget(lines_title)
-
-        self.cand_labels: List[QLabel] = []
-        for _ in range(3):
-            lbl = QLabel("—")
-            lbl.setWordWrap(True)
-            lbl.setStyleSheet("color:#cbd5e1; font-size:8.5pt;")
-            lines_lay.addWidget(lbl)
-            self.cand_labels.append(lbl)
-        body_col.addWidget(lines_card)
-
         # Mini board + position tools
         board_card = QFrame()
         board_card.setObjectName("Card")
@@ -1009,19 +990,6 @@ class CoachWindow(QWidget):
 
         # Text threat warnings are intentionally disabled per user preference
         self.threat_card.setVisible(False)
-
-        for idx, lbl in enumerate(self.cand_labels):
-            if idx < len(feedback.candidates):
-                c = feedback.candidates[idx]
-                color = "#34d399" if idx == 0 else ("#38bdf8" if idx == 1 else "#fbbf24")
-                lbl.setText(
-                    f"<span style='color:{color}; font-weight:700;'>#{c.rank} {c.headline}</span> "
-                    f"<span style='color:#94a3b8;'>[{c.eval_text}]</span> "
-                    f"<span style='color:#cbd5e1;'>{c.pv_text}</span>"
-                )
-                lbl.setVisible(True)
-            else:
-                lbl.setVisible(False)
 
         best_arrow: Optional[Tuple[int, int]] = None
         if feedback.best_from_sq is not None and feedback.best_to_sq is not None:

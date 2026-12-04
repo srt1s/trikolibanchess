@@ -6,9 +6,14 @@ import threading
 import time
 
 import chess
+import chess.svg
 import numpy as np
+from PyQt6.QtCore import QByteArray, Qt
+from PyQt6.QtGui import QFont, QImage, QPainter
+from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtWidgets import QApplication
 
+from board_scanner import scan_board_from_frame
 from board_watcher import (
     BoardWatcher,
     _compute_square_diffs,
@@ -164,8 +169,60 @@ def test_board_watcher() -> None:
     print("Chess.com check red-glow tolerance OK")
 
 
+def render_svg_board(board: chess.Board, last_move: chess.Move | None = None, orientation: chess.Color = chess.WHITE) -> np.ndarray:
+    svg = chess.svg.board(
+        board,
+        lastmove=last_move,
+        orientation=orientation,
+        coordinates=True,
+        size=480,
+    )
+    renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
+    img = QImage(480, 480, QImage.Format.Format_ARGB32)
+    img.fill(Qt.GlobalColor.white)
+    p = QPainter(img)
+    renderer.render(p)
+    p.end()
+    ptr = img.bits()
+    ptr.setsize(480 * 480 * 4)
+    arr = np.frombuffer(ptr, dtype=np.uint8).reshape((480, 480, 4))
+    return arr[:, :, :3].copy()
+
+
+def test_scanner_and_brightness_immunity() -> None:
+    mid_fen = "r2q1rk1/pp2bppp/2n1pn2/2bp4/3P4/2NBPN2/PP3PPP/R1BQ1RK1 b - - 2 9"
+    b = chess.Board(mid_fen)
+    # Render SVG board with a valid last move highlight (e2->e3, so White just moved -> Black's turn!)
+    last_mv = chess.Move.from_uci("e2e3")
+    bgr = render_svg_board(b, last_move=last_mv, orientation=chess.WHITE)
+    # Crop outer coordinate border (~4% margin of chess.svg.board)
+    m = int(480 * 0.04)
+    board_only = bgr[m : 480 - m, m : 480 - m]
+    res = scan_board_from_frame(board_only, "white", default_turn=chess.WHITE)
+    assert res is not None, "Scanner returned None"
+    assert res.board.board_fen() == b.board_fen(), (
+        f"Mid-game FEN mismatch!\nExpected: {b.board_fen()}\nGot:      {res.board.board_fen()}"
+    )
+    assert res.board.turn == chess.BLACK, "Failed to detect Black's turn from last-move highlight"
+    print("Mid-game visual FEN scanner (White orientation + turn detection) OK")
+
+    # Test flipped (Black) orientation too
+    bgr_black = render_svg_board(b, last_move=last_mv, orientation=chess.BLACK)
+    board_only_b = bgr_black[m : 480 - m, m : 480 - m]
+    res_b = scan_board_from_frame(board_only_b, "black", default_turn=chess.WHITE)
+    assert res_b is not None and res_b.board.board_fen() == b.board_fen(), "Black-orientation scan failed"
+    print("Mid-game visual FEN scanner (Black orientation) OK")
+
+    # Test global brightness shift immunity (e.g. adaptive dimming / focus dim)
+    g_bgr, g_gray, g_edge, _ = _extract_square_features(board_only, "white")
+    dimmed = np.clip(board_only.astype(np.int16) - 15, 0, 255).astype(np.uint8)
+    b_bgr, b_gray, b_edge, _ = _extract_square_features(dimmed, "white")
+    comb_shift, _ = _compute_square_diffs(b_bgr, b_gray, b_edge, g_bgr, g_gray, g_edge)
+    assert int(np.sum(comb_shift > 9.0)) == 0, f"False changed squares on brightness shift: {comb_shift}"
+    print("Global brightness shift immunity OK")
+
+
 def test_qt_ui() -> None:
-    from PyQt6.QtGui import QFont
     app = QApplication([])
     app.setFont(QFont("Segoe UI", 9))
     win = CoachWindow()
@@ -194,4 +251,5 @@ if __name__ == "__main__":
     test_engine_and_rapid_cancel()
     test_board_watcher()
     test_qt_ui()
+    test_scanner_and_brightness_immunity()
     print("ALL TESTS PASSED")

@@ -1,0 +1,326 @@
+"""Visual mid-game chessboard scanner (reconstructs FEN from a screen capture)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Dict, Optional, Tuple
+
+import chess
+import chess.svg
+import cv2
+import numpy as np
+from PyQt6.QtCore import QByteArray, Qt
+from PyQt6.QtGui import QImage, QPainter
+from PyQt6.QtSvg import QSvgRenderer
+
+
+@dataclass
+class ScanResult:
+    """Result of visually scanning an 8x8 chessboard image."""
+
+    board: chess.Board
+    occupied_count: int
+    detected_turn_from_highlight: bool
+
+
+def _render_svg_piece_mask(piece: chess.Piece, size: int = 48) -> np.ndarray:
+    """Renders a python-chess SVG piece into a normalized 32x32 binary silhouette mask."""
+    svg_str = chess.svg.piece(piece, size=size)
+    renderer = QSvgRenderer(QByteArray(svg_str.encode("utf-8")))
+    img = QImage(size, size, QImage.Format.Format_ARGB32)
+    img.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(img)
+    renderer.render(painter)
+    painter.end()
+
+    ptr = img.bits()
+    ptr.setsize(size * size * 4)
+    arr = np.frombuffer(ptr, dtype=np.uint8).reshape((size, size, 4))
+    alpha = (arr[:, :, 3] > 80).astype(np.uint8)
+    return _crop_and_resize_mask(alpha, 32)
+
+
+def _crop_and_resize_mask(mask: np.ndarray, target: int = 32) -> np.ndarray:
+    """Crops mask tightly to its foreground bounding box and pads to a square."""
+    ys, xs = np.where(mask > 0)
+    if len(ys) == 0:
+        return np.zeros((target, target), dtype=np.float32)
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    crop = mask[y0:y1, x0:x1]
+    ch, cw = crop.shape
+    side = max(ch, cw)
+    pad = np.zeros((side, side), dtype=np.uint8)
+    oy = (side - ch) // 2
+    ox = (side - cw) // 2
+    pad[oy : oy + ch, ox : ox + cw] = crop
+    resized = cv2.resize(pad * 255, (target, target), interpolation=cv2.INTER_AREA)
+    return (resized > 110).astype(np.float32)
+
+
+_TEMPLATE_CACHE: Dict[chess.PieceType, np.ndarray] = {}
+
+
+def _get_piece_templates() -> Dict[chess.PieceType, np.ndarray]:
+    if not _TEMPLATE_CACHE:
+        for pt in (
+            chess.PAWN,
+            chess.KNIGHT,
+            chess.BISHOP,
+            chess.ROOK,
+            chess.QUEEN,
+            chess.KING,
+        ):
+            _TEMPLATE_CACHE[pt] = _render_svg_piece_mask(chess.Piece(pt, chess.WHITE))
+    return _TEMPLATE_CACHE
+
+
+def _estimate_tile_colors(
+    bgr: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Estimates light/dark background tile BGRs and per-square corner colors."""
+    h, w = bgr.shape[:2]
+    sq_h = h / 8.0
+    sq_w = w / 8.0
+
+    corner_bgrs = np.zeros((8, 8, 3), dtype=np.float32)
+    light_samples = []
+    dark_samples = []
+
+    for row in range(8):
+        # Sample top-right margin of each square (avoids left/bottom coordinate labels & center piece)
+        y0 = max(0, int(round((row + 0.05) * sq_h)))
+        y1 = max(y0 + 2, int(round((row + 0.14) * sq_h)))
+        for col in range(8):
+            x0 = max(0, int(round((col + 0.84) * sq_w)))
+            x1 = min(w, max(x0 + 2, int(round((col + 0.94) * sq_w))))
+            patch = bgr[y0:y1, x0:x1].reshape(-1, 3)
+            med = np.median(patch, axis=0).astype(np.float32)
+            corner_bgrs[row, col] = med
+            if (row + col) % 2 == 0:
+                light_samples.append(med)
+            else:
+                dark_samples.append(med)
+
+    light_bgr = np.median(np.array(light_samples), axis=0)
+    dark_bgr = np.median(np.array(dark_samples), axis=0)
+
+    highlighted = np.zeros((8, 8), dtype=bool)
+    for row in range(8):
+        for col in range(8):
+            ref = light_bgr if (row + col) % 2 == 0 else dark_bgr
+            if float(np.linalg.norm(corner_bgrs[row, col] - ref)) > 22.0:
+                highlighted[row, col] = True
+
+    return light_bgr, dark_bgr, corner_bgrs, highlighted
+
+
+def _extract_fg_mask_and_luma(
+    sq_bgr: np.ndarray, bg_bgr: np.ndarray
+) -> Tuple[np.ndarray, float, float, float]:
+    """Returns tightly cropped 32x32 mask, fg area ratio, bbox height ratio, and interior luma."""
+    sh, sw = sq_bgr.shape[:2]
+    pad_y = max(2, int(sh * 0.06))
+    pad_x = max(2, int(sw * 0.06))
+    inner = sq_bgr[pad_y : sh - pad_y, pad_x : sw - pad_x].astype(np.float32)
+
+    diff = np.linalg.norm(inner - bg_bgr[None, None, :], axis=2)
+    mask = (diff > 26.0).astype(np.uint8)
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+
+    fg_area = float(np.sum(mask)) / float(mask.size)
+    ys, xs = np.where(mask > 0)
+    if len(ys) == 0:
+        return np.zeros((32, 32), dtype=np.float32), 0.0, 0.0, 0.0
+
+    bbox_h = float(ys.max() - ys.min() + 1) / float(mask.shape[0])
+    bbox_w = float(xs.max() - xs.min() + 1) / float(mask.shape[1])
+    if fg_area < 0.05 or bbox_h < 0.25 or bbox_w < 0.18:
+        return np.zeros((32, 32), dtype=np.float32), 0.0, 0.0, 0.0
+
+    # Erode foreground mask so dark outer outline doesn't darken White piece interiors
+    eroded = cv2.erode(mask, kernel, iterations=1)
+    sample_mask = eroded if np.sum(eroded) >= 15 else mask
+    gray = cv2.cvtColor(inner.astype(np.uint8), cv2.COLOR_BGR2GRAY)
+    fg_pixels = gray[sample_mask > 0]
+    p70_luma = float(np.percentile(fg_pixels, 70)) if fg_pixels.size > 0 else 128.0
+
+    norm_mask = _crop_and_resize_mask(mask, 32)
+    return norm_mask, fg_area, bbox_h, p70_luma
+
+
+def _score_piece_types(
+    norm_mask: np.ndarray,
+    fg_area: float,
+    bbox_h: float,
+    templates: Dict[chess.PieceType, np.ndarray],
+) -> Dict[chess.PieceType, float]:
+    """Combines template correlation with gentle invariant silhouette priors."""
+    scores: Dict[chess.PieceType, float] = {}
+
+    for pt, tmpl in templates.items():
+        inter = float(np.sum((norm_mask > 0.5) & (tmpl > 0.5)))
+        union = float(np.sum((norm_mask > 0.5) | (tmpl > 0.5)))
+        iou = inter / union if union > 0 else 0.0
+        corr = float(cv2.matchTemplate(norm_mask, tmpl, cv2.TM_CCOEFF_NORMED)[0, 0])
+        scores[pt] = 0.55 * iou + 0.45 * max(-1.0, corr)
+
+    asym = float(np.mean(np.abs(norm_mask - np.fliplr(norm_mask))))
+    very_top = norm_mask[0:4, :]
+    vt_cols = np.where(np.max(very_top, axis=0) > 0.5)[0]
+    very_top_width = (float(vt_cols.max() - vt_cols.min() + 1) / 32.0) if len(vt_cols) > 0 else 0.0
+
+    top_band = norm_mask[1:8, :]
+    top_cols = np.where(np.max(top_band, axis=0) > 0.5)[0]
+    top_width = (float(top_cols.max() - top_cols.min() + 1) / 32.0) if len(top_cols) > 0 else 0.0
+
+    # Gentle tie-breakers that stay compatible across Chess.com & Lichess piece sets
+    if asym > 0.22:
+        scores[chess.KNIGHT] += 0.16
+    elif asym < 0.14:
+        scores[chess.KNIGHT] -= 0.14
+
+    if very_top_width > 0.45 and top_width > 0.50 and asym < 0.18:
+        scores[chess.ROOK] += 0.08
+    if top_width > 0.56 and very_top_width >= 0.34 and fg_area > 0.40:
+        scores[chess.QUEEN] += 0.08
+    if very_top_width <= 0.34 and asym < 0.18 and fg_area >= 0.38:
+        scores[chess.KING] += 0.06
+    if fg_area < 0.36 and asym < 0.18 and bbox_h < 0.85:
+        scores[chess.PAWN] += 0.05
+
+    return scores
+
+
+def scan_board_from_frame(
+    bgr_board: np.ndarray,
+    player_color: str,
+    default_turn: chess.Color = chess.WHITE,
+) -> Optional[ScanResult]:
+    """Reconstructs a valid chess.Board from an 8x8 BGR screenshot."""
+    h, w = bgr_board.shape[:2]
+    if h < 120 or w < 120:
+        return None
+
+    templates = _get_piece_templates()
+    light_bgr, dark_bgr, corner_bgrs, highlighted = _estimate_tile_colors(bgr_board)
+    sq_h = h / 8.0
+    sq_w = w / 8.0
+
+    occupied: list[dict] = []
+    for row in range(8):
+        y0 = int(round(row * sq_h))
+        y1 = int(round((row + 1) * sq_h))
+        for col in range(8):
+            x0 = int(round(col * sq_w))
+            x1 = int(round((col + 1) * sq_w))
+            sq_bgr = bgr_board[y0:y1, x0:x1]
+            bg = corner_bgrs[row, col] if highlighted[row, col] else (
+                light_bgr if (row + col) % 2 == 0 else dark_bgr
+            )
+            norm_mask, fg_area, bbox_h, p70_luma = _extract_fg_mask_and_luma(sq_bgr, bg)
+            if fg_area <= 0.0:
+                continue
+
+            if player_color == "white":
+                rank = 7 - row
+                file_idx = col
+            else:
+                rank = row
+                file_idx = 7 - col
+            sq = chess.square(file_idx, rank)
+            type_scores = _score_piece_types(norm_mask, fg_area, bbox_h, templates)
+            occupied.append(
+                {
+                    "sq": sq,
+                    "row": row,
+                    "col": col,
+                    "rank": rank,
+                    "luma": p70_luma,
+                    "bbox_h": bbox_h,
+                    "scores": type_scores,
+                    "highlighted": bool(highlighted[row, col]),
+                }
+            )
+
+    if len(occupied) < 2:
+        return None
+
+    # Split White vs Black pieces dynamically by largest gap in interior luminance
+    lumas = sorted(item["luma"] for item in occupied)
+    split_thresh = 135.0
+    if len(lumas) >= 2:
+        max_gap = 0.0
+        for i in range(len(lumas) - 1):
+            gap = lumas[i + 1] - lumas[i]
+            if gap > max_gap:
+                max_gap = gap
+                split_thresh = 0.5 * (lumas[i] + lumas[i + 1])
+        if max_gap < 30.0:
+            split_thresh = 135.0
+
+    for item in occupied:
+        item["color"] = chess.WHITE if item["luma"] >= split_thresh else chess.BLACK
+
+    whites = [it for it in occupied if it["color"] == chess.WHITE]
+    blacks = [it for it in occupied if it["color"] == chess.BLACK]
+    if not whites or not blacks:
+        return None
+
+    board = chess.Board(None)
+    board.clear()
+
+    # Enforce exactly 1 White King and 1 Black King (highest King score + tall bonus)
+    for side_items, side_color in ((whites, chess.WHITE), (blacks, chess.BLACK)):
+        king_item = max(
+            side_items,
+            key=lambda it: it["scores"][chess.KING] + 0.5 * it["bbox_h"],
+        )
+        king_item["assigned"] = chess.KING
+        board.set_piece_at(king_item["sq"], chess.Piece(chess.KING, side_color))
+
+        for it in side_items:
+            if it is king_item:
+                continue
+            allowed = [chess.QUEEN, chess.ROOK, chess.BISHOP, chess.KNIGHT]
+            if it["rank"] not in (0, 7):
+                allowed.append(chess.PAWN)
+            best_pt = max(allowed, key=lambda pt: it["scores"][pt])
+            board.set_piece_at(it["sq"], chess.Piece(best_pt, side_color))
+
+    # Infer whose turn it is from highlighted last-move square(s) (handles normal moves + castling)
+    highlighted_occ = [it for it in occupied if it["highlighted"]]
+    hl_colors = {it["color"] for it in highlighted_occ}
+    detected_turn = False
+    if len(hl_colors) == 1:
+        mover_color = next(iter(hl_colors))
+        board.turn = not mover_color
+        detected_turn = True
+    else:
+        board.turn = default_turn
+
+    # Set plausible castling rights if Kings/Rooks are still on starting squares
+    cr = ""
+    if board.piece_at(chess.E1) == chess.Piece(chess.KING, chess.WHITE):
+        if board.piece_at(chess.H1) == chess.Piece(chess.ROOK, chess.WHITE):
+            cr += "K"
+        if board.piece_at(chess.A1) == chess.Piece(chess.ROOK, chess.WHITE):
+            cr += "Q"
+    if board.piece_at(chess.E8) == chess.Piece(chess.KING, chess.BLACK):
+        if board.piece_at(chess.H8) == chess.Piece(chess.ROOK, chess.BLACK):
+            cr += "k"
+        if board.piece_at(chess.A8) == chess.Piece(chess.ROOK, chess.BLACK):
+            cr += "q"
+    board.set_castling_fen(cr or "-")
+
+    # If the side NOT to move is currently in check (illegal FEN), flip turn
+    if board.was_into_check():
+        board.turn = not board.turn
+
+    return ScanResult(
+        board=board,
+        occupied_count=len(occupied),
+        detected_turn_from_highlight=detected_turn,
+    )

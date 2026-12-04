@@ -132,6 +132,24 @@ def _guess_bottom_color(bgr_board: np.ndarray) -> Optional[str]:
     return "white" if bot_score > top_score else "black"
 
 
+def grab_board_frame(region: BoardRegion) -> Optional[np.ndarray]:
+    """Grabs a single BGR frame of the calibrated chessboard region."""
+    if region.phys_width < 80 or region.phys_height < 80:
+        return None
+    monitor = {
+        "left": int(region.phys_left),
+        "top": int(region.phys_top),
+        "width": int(region.phys_width),
+        "height": int(region.phys_height),
+    }
+    try:
+        with mss.MSS() as sct:
+            raw = sct.grab(monitor)
+        return np.asarray(raw, dtype=np.uint8)[:, :, :3].copy()
+    except Exception:
+        return None
+
+
 def _compute_square_diffs(
     curr_bgr: np.ndarray,
     curr_gray: np.ndarray,
@@ -141,11 +159,15 @@ def _compute_square_diffs(
     base_edge: np.ndarray,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Computes per-square combined change score and normalized edge diff (64,)."""
+    # Compensate for global brightness/Night-Light/focus dimming shifts across the screen
+    gray_delta = curr_gray - base_gray
+    gray_shift = float(np.median(gray_delta))
+    bgr_delta = curr_bgr - base_bgr
+    bgr_shift = np.median(bgr_delta, axis=(0, 1, 2))
+
     edge_diff = np.mean(np.abs(curr_edge - base_edge), axis=(1, 2)) / 4.0
-    gray_diff = np.mean(np.abs(curr_gray - base_gray), axis=(1, 2))
-    bgr_diff = np.mean(np.abs(curr_bgr - base_bgr), axis=(1, 2, 3))
-    # Combining BGR + Gray + Edge ensures same-silhouette piece recaptures (e.g. Rxe8)
-    # still produce a strong visual diff even when edge structure barely changes.
+    gray_diff = np.mean(np.abs(gray_delta - gray_shift), axis=(1, 2))
+    bgr_diff = np.mean(np.abs(bgr_delta - bgr_shift[None, None, None, :]), axis=(1, 2, 3))
     combined = 0.45 * edge_diff + 0.30 * bgr_diff + 0.25 * gray_diff
     return combined, edge_diff
 
@@ -176,6 +198,7 @@ class BoardWatcher:
         self._pending_gray: Optional[np.ndarray] = None
         self._stable_ticks: int = 0
         self._unmatched_ticks: int = 0
+        self._occluded_ticks: int = 0
         self._reset_confirm_ticks: int = 0
         self._last_status_kind: str = ""
         self._reset_cooldown_until: float = 0.0
@@ -232,6 +255,7 @@ class BoardWatcher:
         self._pending_gray = None
         self._stable_ticks = 0
         self._unmatched_ticks = 0
+        self._occluded_ticks = 0
         self._reset_confirm_ticks = 0
         self._last_status_kind = ""
 
@@ -298,6 +322,7 @@ class BoardWatcher:
                         self._pending_gray = None
                         self._stable_ticks = 0
                         self._unmatched_ticks = 0
+                        self._occluded_ticks = 0
                         self._emit_status("ok", "Canlı İzleme")
                         continue
 
@@ -350,11 +375,14 @@ class BoardWatcher:
                         continue
                     self._reset_confirm_ticks = 0
 
-                    # 2. Ignore popups/windows covering or shifting the board
-                    if changed_count > 18:
+                    # 2. Ignore popups/windows covering or shifting the board (require sustained occlusion)
+                    if changed_count > 22:
                         self._stable_ticks = 0
-                        self._emit_status("occluded", "Tahta Örtülü/Kaymış")
+                        self._occluded_ticks += 1
+                        if self._occluded_ticks >= 6:
+                            self._emit_status("occluded", "Tahta Örtülü/Kaymış")
                         continue
+                    self._occluded_ticks = 0
 
                     # 3. Match 1-ply (or 2-ply) legal moves against our current board
                     last_mv = board_copy.peek() if board_copy.move_stack else None

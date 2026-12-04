@@ -10,7 +10,7 @@ from typing import List, Optional, Tuple
 import chess
 import chess.pgn
 import io
-from PyQt6.QtCore import QPoint, Qt, pyqtSignal
+from PyQt6.QtCore import QPoint, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QColor, QFont, QGuiApplication
 from PyQt6.QtWidgets import (
     QApplication,
@@ -29,7 +29,13 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from board_watcher import BoardWatcher
+from board_scanner import scan_board_from_frame
+from board_watcher import (
+    BoardWatcher,
+    _extract_square_features,
+    _looks_like_starting_position,
+    grab_board_frame,
+)
 from coach import CoachFeedback, build_coach_feedback
 from config import BoardRegion, CoachConfig
 from engine import AnalysisResult, StockfishEngine
@@ -432,6 +438,19 @@ class CoachWindow(QWidget):
         btn_resync.clicked.connect(self._resync_baseline)
         pos_btns.addWidget(btn_resync)
         board_lay.addLayout(pos_btns)
+
+        scan_btns = QHBoxLayout()
+        scan_btns.setSpacing(4)
+        btn_scan = QPushButton("🔍 Pozisyonu Tara (Orta Oyun)")
+        btn_scan.setToolTip("Ekrandaki mevcut taş dizilimini okuyup aktif konuma senkronlar")
+        btn_scan.clicked.connect(lambda: self.scan_screen_position(auto_only_if_nonstart=False))
+        scan_btns.addWidget(btn_scan, 2)
+
+        btn_turn = QPushButton("⚡ Sıra Değiştir")
+        btn_turn.setToolTip("Hamle sırasını Beyaz/Siyah arasında çevir")
+        btn_turn.clicked.connect(self.flip_turn)
+        scan_btns.addWidget(btn_turn, 1)
+        board_lay.addLayout(scan_btns)
         body_col.addWidget(board_card)
 
         # Settings card
@@ -500,6 +519,8 @@ class CoachWindow(QWidget):
         self._sync_watcher_config()
         self.watcher.start()
         self._refresh_board_ui_and_analyze()
+        if self.cfg.board_region is not None:
+            QTimer.singleShot(350, lambda: self.scan_screen_position(auto_only_if_nonstart=True))
 
     def _register_hotkeys(self) -> None:
         try:
@@ -630,6 +651,49 @@ class CoachWindow(QWidget):
         self._sync_watcher_config()
         self._refresh_toggle_buttons()
         self._refresh_board_ui_and_analyze()
+        QTimer.singleShot(140, lambda: self.scan_screen_position(auto_only_if_nonstart=True))
+
+    def flip_turn(self) -> None:
+        self.board.turn = not self.board.turn
+        self.eval_history.clear()
+        self.last_eval_cp = None
+        self.last_mover_was_white = None
+        self.watcher.sync_board(self.board, reset_baseline=True)
+        self._refresh_board_ui_and_analyze()
+
+    def scan_screen_position(self, auto_only_if_nonstart: bool = False) -> None:
+        region = self.cfg.board_region
+        if region is None:
+            return
+        frame = grab_board_frame(region)
+        if frame is None:
+            return
+        _, _, _, stds = _extract_square_features(frame, self.cfg.player_color)
+        if _looks_like_starting_position(stds):
+            if auto_only_if_nonstart and self.board.ply() > 0:
+                self.reset_new_game()
+            elif not auto_only_if_nonstart:
+                self.reset_new_game()
+                self.lbl_summary.setText("Başlangıç konumu algılandı.")
+            return
+
+        default_turn = chess.WHITE if self.cfg.player_color == "white" else chess.BLACK
+        scanned = scan_board_from_frame(frame, self.cfg.player_color, default_turn=default_turn)
+        if scanned is None:
+            if not auto_only_if_nonstart:
+                self.lbl_summary.setText("Tahta taranamadı; tahta bölgesinin tam oturduğundan emin ol.")
+            return
+
+        self.board = scanned.board
+        self.eval_history.clear()
+        self.last_eval_cp = None
+        self.last_mover_was_white = None
+        self.watcher.sync_board(self.board, reset_baseline=True)
+        self._refresh_board_ui_and_analyze()
+        turn_hint = "son hamle vurgusundan" if scanned.detected_turn_from_highlight else "varsayılan sıradan"
+        self.lbl_summary.setText(
+            f"Orta oyun pozisyonu tarandı ({scanned.occupied_count} taş, sıra {turn_hint})."
+        )
 
     def _on_calibration_cancelled(self) -> None:
         if self.cfg.board_region is not None and self.cfg.show_arrows:

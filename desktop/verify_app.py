@@ -245,6 +245,11 @@ def test_qt_ui() -> None:
     rep = win.diag.build_text_report(win.cfg, win.board)
     assert "TROUBLESHOOT RAPORU" in rep
     win._troubleshoot_dlg.close()
+    assert not win.threat_card.isVisible(), "Threat text banner should stay hidden"
+    win.toggle_all_overlay()
+    assert not win.isVisible() and not win.board_overlay.isVisible()
+    win.toggle_all_overlay()
+    assert win.isVisible()
     sel = RegionSelectorOverlay("white")
     sel.show()
     app.processEvents()

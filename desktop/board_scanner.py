@@ -109,7 +109,7 @@ def _estimate_tile_colors(
     for row in range(8):
         for col in range(8):
             ref = light_bgr if (row + col) % 2 == 0 else dark_bgr
-            if float(np.linalg.norm(corner_bgrs[row, col] - ref)) > 22.0:
+            if float(np.linalg.norm(corner_bgrs[row, col] - ref)) > 18.0:
                 highlighted[row, col] = True
 
     return light_bgr, dark_bgr, corner_bgrs, highlighted
@@ -222,6 +222,8 @@ def scan_board_from_frame(
 
     templates = _get_piece_templates()
     light_bgr, dark_bgr, corner_bgrs, highlighted = _estimate_tile_colors(bgr_board)
+    if float(np.linalg.norm(light_bgr - dark_bgr)) < 15.0:
+        return None
     sq_h = h / 8.0
     sq_w = w / 8.0
 

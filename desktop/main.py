@@ -49,12 +49,14 @@ from overlay_widgets import (
 from troubleshoot import DiagnosticsStore, TroubleshootDialog
 
 WM_HOTKEY = 0x0312
-HOTKEY_TOGGLE_ARROWS = 1001  # F8
-HOTKEY_SELECT_BOARD = 1002   # F9
-HOTKEY_NEW_GAME = 1003       # F10
+HOTKEY_TOGGLE_ARROWS = 1001   # F8
+HOTKEY_SELECT_BOARD = 1002    # F9
+HOTKEY_NEW_GAME = 1003        # F10
+HOTKEY_TOGGLE_OVERLAY = 1004  # Insert
 VK_F8 = 0x77
 VK_F9 = 0x78
 VK_F10 = 0x79
+VK_INSERT = 0x2D
 
 
 STYLESHEET = """
@@ -206,6 +208,7 @@ class CoachWindow(QWidget):
         self._drag_pos: Optional[QPoint] = None
         self._selector: Optional[RegionSelectorOverlay] = None
         self._troubleshoot_dlg: Optional[TroubleshootDialog] = None
+        self._overlay_visible: bool = True
         self.diag = DiagnosticsStore()
 
         self.board_overlay = BoardOverlay()
@@ -533,7 +536,7 @@ class CoachWindow(QWidget):
         self.watcher.start()
         self._refresh_board_ui_and_analyze()
         if self.cfg.board_region is not None:
-            QTimer.singleShot(350, lambda: self.scan_screen_position(auto_only_if_nonstart=True))
+            QTimer.singleShot(450, lambda: self.scan_screen_position(auto_only_if_nonstart=True))
 
     def _register_hotkeys(self) -> None:
         try:
@@ -542,6 +545,7 @@ class CoachWindow(QWidget):
             u32.RegisterHotKey(hwnd, HOTKEY_TOGGLE_ARROWS, 0, VK_F8)
             u32.RegisterHotKey(hwnd, HOTKEY_SELECT_BOARD, 0, VK_F9)
             u32.RegisterHotKey(hwnd, HOTKEY_NEW_GAME, 0, VK_F10)
+            u32.RegisterHotKey(hwnd, HOTKEY_TOGGLE_OVERLAY, 0, VK_INSERT)
         except Exception:
             pass
 
@@ -549,7 +553,12 @@ class CoachWindow(QWidget):
         try:
             hwnd = int(self.winId())
             u32 = ctypes.windll.user32
-            for hk in (HOTKEY_TOGGLE_ARROWS, HOTKEY_SELECT_BOARD, HOTKEY_NEW_GAME):
+            for hk in (
+                HOTKEY_TOGGLE_ARROWS,
+                HOTKEY_SELECT_BOARD,
+                HOTKEY_NEW_GAME,
+                HOTKEY_TOGGLE_OVERLAY,
+            ):
                 u32.UnregisterHotKey(hwnd, hk)
         except Exception:
             pass
@@ -571,6 +580,9 @@ class CoachWindow(QWidget):
                     return True, 0
                 if hk_id == HOTKEY_NEW_GAME:
                     self.reset_new_game()
+                    return True, 0
+                if hk_id == HOTKEY_TOGGLE_OVERLAY:
+                    self.toggle_all_overlay()
                     return True, 0
         return False, 0
 
@@ -706,9 +718,31 @@ class CoachWindow(QWidget):
         self.watcher.sync_board(self.board, reset_baseline=True)
         self._refresh_board_ui_and_analyze()
         turn_hint = "son hamle vurgusundan" if scanned.detected_turn_from_highlight else "varsayılan sıradan"
+        self.diag.log(
+            "SCANNER",
+            "Orta oyun pozisyonu tarandi",
+            pieces=scanned.occupied_count,
+            turn=("w" if self.board.turn == chess.WHITE else "b"),
+            from_hl=scanned.detected_turn_from_highlight,
+            fen=self.board.fen(),
+        )
         self.lbl_summary.setText(
             f"Orta oyun pozisyonu tarandı ({scanned.occupied_count} taş, sıra {turn_hint})."
         )
+
+    def toggle_all_overlay(self) -> None:
+        """Insert hotkey: toggles both floating panel and board arrow overlay visibility."""
+        self._overlay_visible = not self._overlay_visible
+        if self._overlay_visible:
+            self.show()
+            if self.cfg.board_region is not None and self.cfg.show_arrows:
+                self.board_overlay.show()
+                exclude_window_from_capture(self.board_overlay)
+            self.diag.log("UI", "Overlay acildi (Insert)")
+        else:
+            self.board_overlay.hide()
+            self.hide()
+            self.diag.log("UI", "Overlay gizlendi (Insert)")
 
     def _on_calibration_cancelled(self) -> None:
         if self.cfg.board_region is not None and self.cfg.show_arrows:
@@ -973,11 +1007,8 @@ class CoachWindow(QWidget):
         else:
             self.lbl_last_badge.setVisible(False)
 
-        if feedback.threat_warning and self.cfg.show_threat_arrow:
-            self.lbl_threat.setText(f"⚠ {feedback.threat_warning}")
-            self.threat_card.setVisible(True)
-        else:
-            self.threat_card.setVisible(False)
+        # Text threat warnings are intentionally disabled per user preference
+        self.threat_card.setVisible(False)
 
         for idx, lbl in enumerate(self.cand_labels):
             if idx < len(feedback.candidates):
@@ -1015,7 +1046,7 @@ class CoachWindow(QWidget):
             player_color=self.cfg.player_color,
             candidates=candidates,
             threat_move=threat_pair,
-            show_arrows=self.cfg.show_arrows,
+            show_arrows=self.cfg.show_arrows and self._overlay_visible,
             show_secondary=self.cfg.show_secondary_arrows,
             show_threat=self.cfg.show_threat_arrow,
             show_label=self.cfg.show_square_labels,

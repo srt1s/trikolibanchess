@@ -14,6 +14,7 @@ Windows ve Android için Stockfish tabanlı ekran üstü (overlay) satranç anal
 - `desktop/` (Python + PyQt6 + OpenCV + Stockfish) ve `android/` (Kotlin + MediaProjection + SYSTEM_ALERT_WINDOW + ARM64 Stockfish) kaynak kodları
 
 ## Kısayollar (Windows)
-- `F8`: Okları aç / kapat
+- `Insert`: Tüm overlay'i (panel + oklar) gizle / aç
+- `F8`: Yalnızca tahta üzerindeki okları aç / kapat
 - `F9`: Tahta bölgesini seç / kalibre et
 - `F10`: Yeni oyun (başlangıca sıfırla)

@@ -113,14 +113,25 @@ class DiagnosticsStore:
             if bgr is not None:
                 self.latest_bgr = bgr.copy()
 
-    def capture_anomaly(self, note: str, frame: Optional[np.ndarray]) -> None:
+    def capture_anomaly(
+        self, note: str, frame: Optional[np.ndarray], board: Optional[chess.Board] = None, player_color: str = "white", is_desync: bool = False
+    ) -> None:
         with self._lock:
             self.anomaly_note = f"[{datetime.now().strftime('%H:%M:%S')}] {note}"
             if frame is not None:
                 self.anomaly_snapshot = frame.copy()
                 try:
                     self._diag_dir.mkdir(parents=True, exist_ok=True)
-                    cv2.imwrite(str(self._diag_dir / "last_anomaly.png"), frame)
+                    fname = "last_desync.png" if is_desync else "last_anomaly.png"
+                    cv2.imwrite(str(self._diag_dir / fname), frame)
+                except OSError:
+                    pass
+        if is_desync and board is not None:
+            comp = self.build_comparison_image(board, player_color)
+            if comp is not None:
+                try:
+                    self._diag_dir.mkdir(parents=True, exist_ok=True)
+                    cv2.imwrite(str(self._diag_dir / "last_desync_comparison.png"), comp)
                 except OSError:
                     pass
 

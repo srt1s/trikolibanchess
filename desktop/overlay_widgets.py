@@ -27,14 +27,15 @@ from config import BoardRegion
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
 
 
-def exclude_window_from_capture(widget: QWidget) -> None:
+def exclude_window_from_capture(widget: QWidget) -> bool:
     """Hides the overlay window from screen capture (Windows 10 2004+ / 11)."""
     try:
         hwnd = int(widget.winId())
         user32 = ctypes.windll.user32
-        user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+        ok = bool(user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE))
+        return ok
     except Exception:
-        pass
+        return False
 
 
 def _square_center(

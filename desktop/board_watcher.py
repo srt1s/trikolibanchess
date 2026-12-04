@@ -332,7 +332,7 @@ class BoardWatcher:
                             None, frame, combined, norm_edge, gray_diff, bgr_diff
                         )
 
-                    if float(np.max(combined)) < 6.5:
+                    if float(np.max(combined)) < 8.5:
                         self._pending_gray = None
                         self._stable_ticks = 0
                         self._unmatched_ticks = 0
@@ -436,13 +436,23 @@ class BoardWatcher:
                             self.diag.log("WATCHER", "Hamle algilandi", move=uci_str, ply=self._board.ply(), changed=changed_count, top=top_info)
                         self.on_moves_detected(matched)
                     else:
+                        # Ignore Chess.com click selection / legal-move dots when no piece actually moved
+                        if float(np.max(norm_edge)) < 8.0 and changed_count <= 2:
+                            self._unmatched_ticks = 0
+                            continue
                         self._unmatched_ticks += 1
                         if self.diag is not None and self._unmatched_ticks in (2, 8):
                             diag_reason = self._explain_unmatched(board_copy, combined, norm_edge, last_mv)
                             self.diag.last_unmatched_summary = diag_reason
                             self.diag.log("WATCHER", "Eslesmeyen degisim", tick=self._unmatched_ticks, changed=changed_count, detail=diag_reason)
                             if self._unmatched_ticks == 8:
-                                self.diag.capture_anomaly(f"Senkron bozuldu: {diag_reason}", frame)
+                                self.diag.capture_anomaly(
+                                    f"Senkron bozuldu: {diag_reason}",
+                                    frame,
+                                    board=board_copy,
+                                    player_color=color,
+                                    is_desync=True,
+                                )
                         if self._unmatched_ticks >= 8 and changed_count >= 2:
                             self._emit_status("desync", "Senkron Kontrol Et")
 

@@ -44,6 +44,7 @@ from overlay_widgets import (
     EvalBarWidget,
     MiniBoardWidget,
     RegionSelectorOverlay,
+    exclude_window_from_capture,
 )
 from troubleshoot import DiagnosticsStore, TroubleshootDialog
 
@@ -526,6 +527,8 @@ class CoachWindow(QWidget):
 
         if self.cfg.board_region is not None:
             self.board_overlay.set_region(self.cfg.board_region)
+            wda_ok = exclude_window_from_capture(self.board_overlay)
+            self.diag.log("UI", "Overlay WDA durumu", excluded_from_capture=wda_ok)
         self._sync_watcher_config()
         self.watcher.start()
         self._refresh_board_ui_and_analyze()
@@ -656,6 +659,8 @@ class CoachWindow(QWidget):
         self.cfg.board_region = region
         self.cfg.save()
         self.board_overlay.set_region(region)
+        wda_ok = exclude_window_from_capture(self.board_overlay)
+        self.diag.log("UI", "Tahta kalibre edildi", wda_excluded=wda_ok, w=region.width, h=region.height)
         self._snap_next_to_board(region)
         self.watcher.sync_board(self.board, reset_baseline=True)
         self._sync_watcher_config()

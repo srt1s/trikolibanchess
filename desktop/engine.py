@@ -268,7 +268,13 @@ class StockfishEngine:
                     continue
 
             self._cancel_current.clear()
-            self._run_single_analysis(req)
+            try:
+                self._run_single_analysis(req)
+            except Exception as exc:
+                if self.diag is not None:
+                    self.diag.log("ENGINE_ERR", str(exc), fen=req.get("fen", ""))
+                with self._lock:
+                    self._searching = False
 
     def _run_single_analysis(self, req: dict) -> None:
         proc = self._proc
@@ -280,8 +286,11 @@ class StockfishEngine:
         check_threat: bool = req["check_threat"]
         req_id: int = req["id"]
 
-        board = chess.Board(fen)
-        if board.is_game_over():
+        try:
+            board = chess.Board(fen)
+        except ValueError:
+            return
+        if not board.is_valid() or board.is_game_over():
             result = AnalysisResult(fen=fen, lines=[], is_final=True)
             if self.on_result:
                 self.on_result(result)
@@ -399,6 +408,7 @@ class StockfishEngine:
         if req_id != self._latest_request_id or self._cancel_current.is_set():
             return
 
+        self._restarts_attempted = 0
         if self.diag is not None:
             elapsed_ms = (time.perf_counter() - t_start) * 1000.0
             self.diag.last_engine_ms = elapsed_ms
@@ -430,7 +440,7 @@ class StockfishEngine:
         flipped = board.copy(stack=False)
         flipped.turn = not board.turn
         flipped.ep_square = None
-        if flipped.is_game_over():
+        if not flipped.is_valid() or flipped.is_game_over():
             return None
 
         opp_sign = 1 if flipped.turn == chess.WHITE else -1

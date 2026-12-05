@@ -277,39 +277,48 @@ class BoardWatcher:
             self.on_status(kind, msg)
 
     def _watch_loop(self) -> None:
-        with mss.MSS() as sct:
-            while not self._stop_event.is_set():
-                time.sleep(0.11)
-                with self._lock:
-                    region = self._region
-                    enabled = self._enabled
-                    color = self._player_color
-                    board_copy = self._board.copy(stack=True)
-                    auto_reset = self._auto_reset
+        while not self._stop_event.is_set():
+            try:
+                with mss.MSS() as sct:
+                    self._watch_inner_loop(sct)
+            except Exception as exc:
+                if self.diag is not None:
+                    self.diag.log("WATCHER_ERR", str(exc))
+                time.sleep(0.5)
 
-                if not enabled or region is None:
-                    continue
-                if region.phys_width < 80 or region.phys_height < 80:
-                    continue
+    def _watch_inner_loop(self, sct: "mss.base.MSSBase") -> None:
+        while not self._stop_event.is_set():
+            time.sleep(0.11)
+            with self._lock:
+                region = self._region
+                enabled = self._enabled
+                color = self._player_color
+                board_copy = self._board.copy(stack=True)
+                auto_reset = self._auto_reset
 
-                monitor = {
-                    "left": int(region.phys_left),
-                    "top": int(region.phys_top),
-                    "width": int(region.phys_width),
-                    "height": int(region.phys_height),
-                }
-                try:
-                    raw = sct.grab(monitor)
-                except Exception:
-                    continue
+            if not enabled or region is None:
+                continue
+            if region.phys_width < 80 or region.phys_height < 80:
+                continue
 
-                t0 = time.perf_counter()
-                frame = np.asarray(raw, dtype=np.uint8)[:, :, :3].copy()
-                curr_bgr, curr_gray, curr_edge, curr_stds = _extract_square_features(
-                    frame, color
-                )
+            monitor = {
+                "left": int(region.phys_left),
+                "top": int(region.phys_top),
+                "width": int(region.phys_width),
+                "height": int(region.phys_height),
+            }
+            try:
+                raw = sct.grab(monitor)
+            except Exception:
+                continue
 
-                with self._lock:
+            t0 = time.perf_counter()
+            frame = np.asarray(raw, dtype=np.uint8)[:, :, :3].copy()
+            curr_bgr, curr_gray, curr_edge, curr_stds = _extract_square_features(
+                frame, color
+            )
+
+            with self._lock:
                     if self._baseline_gray is None or self._baseline_edge is None or self._baseline_bgr is None:
                         self._baseline_frame = frame
                         self._baseline_bgr = curr_bgr

@@ -63,6 +63,11 @@ def test_engine_and_rapid_cancel() -> None:
     eng = StockfishEngine(DEFAULT_STOCKFISH_PATH, threads=2, on_result=on_res)
     assert eng.start(), "Stockfish failed to start"
 
+    # Sending an illegal FEN (>32 pieces / invalid check) must NOT crash Stockfish
+    eng.analyze("RNBKQBNR/PPPNBPPP/Q1QnP1Q1/8/3r4/3nq3/pppnQppp/nnnknnnr b - - 0 1", movetime_ms=200)
+    time.sleep(0.15)
+    assert eng._restarts_attempted == 0, "Stockfish crashed on invalid FEN"
+
     # Rapidly fire 5 positions in 30ms to test cancellation & thread safety
     b = chess.Board()
     for uci in ("e2e4", "e7e5", "g1f3", "b8c6"):
@@ -238,6 +243,20 @@ def test_scanner_and_brightness_immunity() -> None:
     comb_shift, _, _, _ = _compute_square_diffs(b_bgr, b_gray, b_edge, g_bgr, g_gray, g_edge)
     assert int(np.sum(comb_shift > 9.0)) == 0, f"False changed squares on brightness shift: {comb_shift}"
     print("Global brightness shift immunity OK")
+
+    # Reject garbage >32-piece noisy screenshots instead of producing illegal FENs that crash Stockfish
+    rng = np.random.default_rng(42)
+    noisy = np.zeros((320, 320, 3), dtype=np.uint8)
+    for r in range(8):
+        for c in range(8):
+            bg = (235, 236, 208) if (r + c) % 2 == 0 else (115, 149, 82)
+            noisy[r * 40 : (r + 1) * 40, c * 40 : (c + 1) * 40] = bg
+            if r * 8 + c < 40:
+                noisy[r * 40 + 8 : r * 40 + 32, c * 40 + 8 : c * 40 + 32] = (
+                    (245, 245, 245) if (r + c) % 2 == 0 else (30, 30, 30)
+                )
+    assert scan_board_from_frame(noisy, "white") is None, "Scanner must reject >32-piece illegal board"
+    print("Scanner >32-piece illegal FEN rejection OK")
 
 
 def test_qt_ui() -> None:

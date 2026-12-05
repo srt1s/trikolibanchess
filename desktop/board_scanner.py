@@ -147,7 +147,7 @@ def _extract_fg_mask_and_luma(
 
     bbox_h = float(ys.max() - ys.min() + 1) / float(mask.shape[0])
     bbox_w = float(xs.max() - xs.min() + 1) / float(mask.shape[1])
-    if fg_area < 0.05 or bbox_h < 0.25 or bbox_w < 0.18:
+    if fg_area < 0.068 or bbox_h < 0.28 or bbox_w < 0.20:
         return np.zeros((32, 32), dtype=np.float32), 0.0, 0.0, 0.0
 
     # Erode foreground mask so dark outer outline doesn't darken White piece interiors
@@ -263,7 +263,7 @@ def scan_board_from_frame(
                 }
             )
 
-    if len(occupied) < 2:
+    if len(occupied) < 2 or len(occupied) > 32:
         return None
 
     max_board_h = max(it["bbox_h"] for it in occupied)
@@ -290,7 +290,7 @@ def scan_board_from_frame(
 
     whites = [it for it in occupied if it["color"] == chess.WHITE]
     blacks = [it for it in occupied if it["color"] == chess.BLACK]
-    if not whites or not blacks:
+    if not whites or not blacks or len(whites) > 16 or len(blacks) > 16:
         return None
 
     board = chess.Board(None)
@@ -342,6 +342,11 @@ def scan_board_from_frame(
     # If the side NOT to move is currently in check (illegal FEN), flip turn
     if board.was_into_check():
         board.turn = not board.turn
+
+    if not board.is_valid():
+        board.set_castling_fen("-")
+        if not board.is_valid():
+            return None
 
     return ScanResult(
         board=board,

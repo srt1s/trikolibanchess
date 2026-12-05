@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import ctypes
+import faulthandler
+import io
 import sys
+import threading
 from ctypes import wintypes
 from typing import List, Optional, Tuple
 
 import chess
 import chess.pgn
-import io
 from PyQt6.QtCore import QPoint, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QFont, QGuiApplication
+from PyQt6.QtGui import QAction, QColor, QFont, QGuiApplication, QIcon, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -21,10 +23,12 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
     QSlider,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
@@ -33,11 +37,12 @@ from board_scanner import scan_board_from_frame
 from board_watcher import (
     BoardWatcher,
     _extract_square_features,
+    _guess_bottom_color,
     _looks_like_starting_position,
     grab_board_frame,
 )
 from coach import CoachFeedback, build_coach_feedback
-from config import BoardRegion, CoachConfig
+from config import APP_DIR, BoardRegion, CoachConfig
 from engine import AnalysisResult, StockfishEngine
 from overlay_widgets import (
     BoardOverlay,
@@ -235,8 +240,48 @@ class CoachWindow(QWidget):
         self.watcher_status_sig.connect(self._on_watcher_status)
 
         self._build_ui()
+        self._setup_tray()
         self._restore_position()
         self._start_services()
+
+    def _setup_tray(self) -> None:
+        """Creates a system tray icon so hiding via Insert never exits the app."""
+        self._tray: Optional[QSystemTrayIcon] = None
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        pix = QPixmap(32, 32)
+        pix.fill(QColor("#0b1120"))
+        p = QPainter(pix)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setBrush(QColor("#10b981"))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawRoundedRect(2, 2, 28, 28, 7, 7)
+        p.setPen(QColor("#0b1120"))
+        p.setFont(QFont("Segoe UI Symbol", 16, QFont.Weight.Bold))
+        p.drawText(pix.rect(), Qt.AlignmentFlag.AlignCenter, "♟")
+        p.end()
+
+        tray = QSystemTrayIcon(QIcon(pix), self)
+        tray.setToolTip("trikolibanchess (Göster/Gizle: Insert)")
+        menu = QMenu(self)
+        act_toggle = QAction("Göster / Gizle (Insert)", self)
+        act_toggle.triggered.connect(self.toggle_all_overlay)
+        menu.addAction(act_toggle)
+        act_diag = QAction("Sorun Gider", self)
+        act_diag.triggered.connect(self.open_troubleshoot)
+        menu.addAction(act_diag)
+        menu.addSeparator()
+        act_quit = QAction("Çıkış", self)
+        act_quit.triggered.connect(self.close)
+        menu.addAction(act_quit)
+        tray.setContextMenu(menu)
+        tray.activated.connect(
+            lambda reason: self.toggle_all_overlay()
+            if reason == QSystemTrayIcon.ActivationReason.Trigger
+            else None
+        )
+        tray.show()
+        self._tray = tray
 
     def _build_ui(self) -> None:
         outer = QHBoxLayout(self)
@@ -678,7 +723,13 @@ class CoachWindow(QWidget):
             return
         _, _, _, stds = _extract_square_features(frame, self.cfg.player_color)
         if _looks_like_starting_position(stds):
-            if auto_only_if_nonstart and self.board.ply() > 0:
+            guessed = _guess_bottom_color(frame)
+            if guessed in ("white", "black") and guessed != self.cfg.player_color:
+                self.cfg.player_color = guessed
+                self.cfg.save()
+                self._refresh_toggle_buttons()
+                self._sync_watcher_config()
+            if auto_only_if_nonstart and (self.board.ply() > 0 or self.board.fen() != chess.STARTING_FEN):
                 self.reset_new_game()
             elif not auto_only_if_nonstart:
                 self.reset_new_game()
@@ -1044,14 +1095,30 @@ class CoachWindow(QWidget):
         self.cfg.save()
         self.watcher.stop()
         self.engine.stop()
+        if self._troubleshoot_dlg is not None:
+            self._troubleshoot_dlg.close()
         self.board_overlay.close()
+        if getattr(self, "_tray", None) is not None:
+            self._tray.hide()
         super().closeEvent(event)
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
 
 def main() -> int:
+    diag_dir = APP_DIR / "diagnostics"
+    crash_fh = None
+    try:
+        diag_dir.mkdir(parents=True, exist_ok=True)
+        crash_fh = open(diag_dir / "crash.log", "w", encoding="utf-8")
+        faulthandler.enable(file=crash_fh, all_threads=True)
+    except OSError:
+        crash_fh = None
+
     app = QApplication(sys.argv)
     app.setFont(QFont("Segoe UI", 9))
-    app.setQuitOnLastWindowClosed(True)
+    app.setQuitOnLastWindowClosed(False)
     win = CoachWindow()
 
     def _excepthook(exc_type, exc_val, exc_tb) -> None:
@@ -1060,9 +1127,24 @@ def main() -> int:
         win.diag.log("CRASH", str(exc_val), trace=tb_txt.replace("\n", " | "))
         sys.__excepthook__(exc_type, exc_val, exc_tb)
 
+    def _thread_excepthook(args: threading.ExceptHookArgs) -> None:
+        import traceback
+        tb_txt = "".join(
+            traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)
+        )
+        win.diag.log("THREAD_CRASH", str(args.exc_value), thread=args.thread.name if args.thread else "?", trace=tb_txt.replace("\n", " | "))
+
     sys.excepthook = _excepthook
+    threading.excepthook = _thread_excepthook
     win.show()
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        if crash_fh is not None:
+            try:
+                crash_fh.close()
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

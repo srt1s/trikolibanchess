@@ -187,24 +187,26 @@ def _score_piece_types(
     top_cols = np.where(np.max(top_band, axis=0) > 0.5)[0]
     top_width = (float(top_cols.max() - top_cols.min() + 1) / 32.0) if len(top_cols) > 0 else 0.0
 
-    # Knight is the only asymmetric piece
-    if asym >= 0.13:
-        scores[chess.KNIGHT] += 0.30
+    # Knight is the only strongly asymmetric piece; mild shading on Neo sprites can give ~0.13-0.17
+    if asym >= 0.21:
+        scores[chess.KNIGHT] += 0.22
+    elif asym >= 0.16:
+        scores[chess.KNIGHT] += 0.06
     else:
-        scores[chess.KNIGHT] -= 0.18
+        scores[chess.KNIGHT] -= 0.16
 
     # Pawns are noticeably shorter & smaller area than major/minor pieces
     rel_h = bbox_h / max(0.01, max_board_h)
-    if fg_area < 0.355 and rel_h < 0.92 and asym < 0.13:
+    if fg_area < 0.355 and rel_h < 0.92 and asym < 0.18:
         scores[chess.PAWN] += 0.16
     elif fg_area >= 0.37 or rel_h >= 0.94:
         scores[chess.PAWN] -= 0.18
 
-    if very_top_width > 0.45 and top_width > 0.50 and asym < 0.13:
+    if very_top_width > 0.45 and top_width > 0.50 and asym < 0.19:
         scores[chess.ROOK] += 0.08
     if top_width > 0.56 and very_top_width >= 0.34 and fg_area > 0.42:
         scores[chess.QUEEN] += 0.08
-    if very_top_width <= 0.34 and asym < 0.13 and fg_area >= 0.40:
+    if very_top_width <= 0.34 and asym < 0.19 and fg_area >= 0.40:
         scores[chess.KING] += 0.06
 
     return scores
@@ -296,7 +298,13 @@ def scan_board_from_frame(
     board = chess.Board(None)
     board.clear()
 
-    # Enforce exactly 1 White King and 1 Black King (highest King score + tall bonus)
+    # Enforce exactly 1 King per side and Stockfish-valid piece counts via promotion conservation
+    base_caps = {
+        chess.QUEEN: 1,
+        chess.ROOK: 2,
+        chess.BISHOP: 2,
+        chess.KNIGHT: 2,
+    }
     for side_items, side_color in ((whites, chess.WHITE), (blacks, chess.BLACK)):
         king_item = max(
             side_items,
@@ -305,14 +313,55 @@ def scan_board_from_frame(
         king_item["assigned"] = chess.KING
         board.set_piece_at(king_item["sq"], chess.Piece(chess.KING, side_color))
 
-        for it in side_items:
-            if it is king_item:
-                continue
+        others = [it for it in side_items if it is not king_item]
+        pawn_candidates = []
+        non_pawns = []
+        for it in others:
             allowed = [chess.QUEEN, chess.ROOK, chess.BISHOP, chess.KNIGHT]
             if it["rank"] not in (0, 7):
                 allowed.append(chess.PAWN)
             best_pt = max(allowed, key=lambda pt: it["scores"][pt])
-            board.set_piece_at(it["sq"], chess.Piece(best_pt, side_color))
+            if best_pt == chess.PAWN:
+                pawn_candidates.append(it)
+            else:
+                non_pawns.append(it)
+
+        # Cap pawns at 8; overflow goes to piece classification
+        if len(pawn_candidates) > 8:
+            pawn_candidates.sort(key=lambda it: it["scores"][chess.PAWN], reverse=True)
+            non_pawns.extend(pawn_candidates[8:])
+            pawn_candidates = pawn_candidates[:8]
+
+        for it in pawn_candidates:
+            board.set_piece_at(it["sq"], chess.Piece(chess.PAWN, side_color))
+
+        promotions_left = max(0, 8 - len(pawn_candidates))
+        used = {pt: 0 for pt in base_caps}
+        non_pawns.sort(
+            key=lambda it: sorted(
+                (it["scores"][pt] for pt in base_caps), reverse=True
+            )[0]
+            - sorted((it["scores"][pt] for pt in base_caps), reverse=True)[1],
+            reverse=True,
+        )
+        for it in non_pawns:
+            ranked_pts = sorted(base_caps, key=lambda pt: it["scores"][pt], reverse=True)
+            chosen: Optional[chess.PieceType] = None
+            top_pt = ranked_pts[0]
+            if used[top_pt] < base_caps[top_pt]:
+                chosen = top_pt
+            elif promotions_left > 0:
+                chosen = top_pt
+                promotions_left -= 1
+            else:
+                for pt in ranked_pts:
+                    if used[pt] < base_caps[pt]:
+                        chosen = pt
+                        break
+                if chosen is None:
+                    chosen = top_pt
+            used[chosen] += 1
+            board.set_piece_at(it["sq"], chess.Piece(chosen, side_color))
 
     # Infer whose turn it is from highlighted last-move square(s) (handles normal moves + castling)
     highlighted_occ = [it for it in occupied if it["highlighted"]]

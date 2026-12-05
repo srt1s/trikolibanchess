@@ -70,6 +70,33 @@ class AnalysisResult:
     is_final: bool = False
 
 
+def _is_stockfish_supported(board: chess.Board) -> bool:
+    """Checks standard chess legality plus Stockfish 19 promotion/piece-count limits."""
+    if not board.is_valid():
+        return False
+    for color in (chess.WHITE, chess.BLACK):
+        kings = len(board.pieces(chess.KING, color))
+        pawns = len(board.pieces(chess.PAWN, color))
+        queens = len(board.pieces(chess.QUEEN, color))
+        rooks = len(board.pieces(chess.ROOK, color))
+        bishops = len(board.pieces(chess.BISHOP, color))
+        knights = len(board.pieces(chess.KNIGHT, color))
+        if kings != 1 or pawns > 8:
+            return False
+        total = kings + pawns + queens + rooks + bishops + knights
+        if total > 16:
+            return False
+        extra = (
+            max(0, queens - 1)
+            + max(0, rooks - 2)
+            + max(0, bishops - 2)
+            + max(0, knights - 2)
+        )
+        if extra > (8 - pawns):
+            return False
+    return True
+
+
 class StockfishEngine:
     """Manages a persistent Stockfish UCI process on a background worker thread."""
 
@@ -98,6 +125,7 @@ class StockfishEngine:
         self._searching = False
         self._latest_request_id = 0
         self._restarts_attempted = 0
+        self._last_restart_time = 0.0
 
     def start(self) -> bool:
         if not self._spawn_process():
@@ -254,10 +282,14 @@ class StockfishEngine:
             if req["id"] != self._latest_request_id:
                 continue
 
-            # Auto-restart engine once if the subprocess crashed unexpectedly
+            # Auto-restart engine if the subprocess crashed unexpectedly (reset burst counter after 15s calm)
             if self._proc is None or self._proc.poll() is not None:
+                now = time.monotonic()
+                if now - self._last_restart_time > 15.0:
+                    self._restarts_attempted = 0
                 if self._restarts_attempted < 3:
                     self._restarts_attempted += 1
+                    self._last_restart_time = now
                     if self.diag is not None:
                         self.diag.engine_restarts = self._restarts_attempted
                         self.diag.log("ENGINE", "Stockfish yeniden baslatiliyor", attempt=self._restarts_attempted)
@@ -290,7 +322,9 @@ class StockfishEngine:
             board = chess.Board(fen)
         except ValueError:
             return
-        if not board.is_valid() or board.is_game_over():
+        if not _is_stockfish_supported(board) or board.is_game_over():
+            if self.diag is not None and not _is_stockfish_supported(board):
+                self.diag.log("ENGINE_SKIP", "Stockfish icin gecersiz/desteklenmeyen FEN atlandi", fen=fen)
             result = AnalysisResult(fen=fen, lines=[], is_final=True)
             if self.on_result:
                 self.on_result(result)
@@ -328,6 +362,10 @@ class StockfishEngine:
                     self.on_error("Stockfish beklenmedik şekilde kapandı, yeniden başlatılıyor...")
                 return
             text = raw_line.strip()
+            if text.startswith("info string CRITICAL ERROR"):
+                if self.diag is not None:
+                    self.diag.log("ENGINE_CRITICAL", text, fen=fen)
+                break
             if text.startswith("bestmove"):
                 break
             if not text.startswith("info "):
@@ -440,7 +478,7 @@ class StockfishEngine:
         flipped = board.copy(stack=False)
         flipped.turn = not board.turn
         flipped.ep_square = None
-        if not flipped.is_valid() or flipped.is_game_over():
+        if not _is_stockfish_supported(flipped) or flipped.is_game_over():
             return None
 
         opp_sign = 1 if flipped.turn == chess.WHITE else -1
@@ -467,6 +505,10 @@ class StockfishEngine:
             if not raw_line:
                 break
             text = raw_line.strip()
+            if text.startswith("info string CRITICAL ERROR"):
+                if self.diag is not None:
+                    self.diag.log("ENGINE_CRITICAL", text, fen=fen)
+                break
             if text.startswith("bestmove"):
                 parts = text.split()
                 if len(parts) >= 2 and parts[1] != "(none)":

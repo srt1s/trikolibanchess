@@ -63,10 +63,14 @@ def test_engine_and_rapid_cancel() -> None:
     eng = StockfishEngine(DEFAULT_STOCKFISH_PATH, threads=2, on_result=on_res)
     assert eng.start(), "Stockfish failed to start"
 
-    # Sending an illegal FEN (>32 pieces / invalid check) must NOT crash Stockfish
-    eng.analyze("RNBKQBNR/PPPNBPPP/Q1QnP1Q1/8/3r4/3nq3/pppnQppp/nnnknnnr b - - 0 1", movetime_ms=200)
-    time.sleep(0.15)
-    assert eng._restarts_attempted == 0, "Stockfish crashed on invalid FEN"
+    # Sending an illegal FEN (>32 pieces or Stockfish-unsupported 6-knight-with-8-pawns) must NOT crash Stockfish
+    for bad_fen in (
+        "RNBKQBNR/PPPNBPPP/Q1QnP1Q1/8/3r4/3nq3/pppnQppp/nnnknnnr b - - 0 1",
+        "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNNNKNNN w Qkq - 0 1",
+    ):
+        eng.analyze(bad_fen, movetime_ms=200)
+        time.sleep(0.15)
+        assert eng._restarts_attempted == 0, f"Stockfish crashed on unsupported FEN: {bad_fen}"
 
     # Rapidly fire 5 positions in 30ms to test cancellation & thread safety
     b = chess.Board()
